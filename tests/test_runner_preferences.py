@@ -11,7 +11,7 @@ from ticket_app.preferences import (
     OrderCheckResult,
     SeatRelationPreference,
 )
-from ticket_app.runner import TicketRunner
+from ticket_app.runner import BookingOutcome, TicketRunner
 from ticket_app.runtime import CancellationToken, RunCancelled
 
 
@@ -23,6 +23,21 @@ class FakeBookingClient:
         self.preference_payload = None
         self.after_queue = None
         self.after_confirm = None
+
+    def check_session(self):
+        return True
+
+    def get_booking_passengers(self, _token):
+        return [
+            {
+                "passenger_name": name,
+                "passenger_type": "1",
+                "passenger_id_type_code": "1",
+                "passenger_id_no": f"ID-{index}",
+                "mobile_no": "PHONE",
+            }
+            for index, name in enumerate(("测试甲", "测试乙"), 1)
+        ]
 
     def submit_order_request(self, _ticket):
         return True, "OK"
@@ -60,6 +75,8 @@ def make_runner(client, *, seat=None, berth=None, attempts=2):
         order_wait_attempts=attempts,
         order_wait_interval_seconds=0.001,
         perf_log=False,
+        passenger_names=["测试甲", "测试乙"],
+        passenger_ticket_types={},
     )
     runner.client = client
     runner.cancel_token = CancellationToken()
@@ -80,10 +97,6 @@ def candidate(label="二等座", code="O"):
     }
 
 
-def passengers(count=2):
-    return PreparedPassengerSet([{} for _ in range(count)], "ticket", "old")
-
-
 def test_runner_sends_one_capability_checked_seat_payload():
     capabilities = OrderCapabilities.from_mapping(
         {"canChooseSeats": "Y", "choose_Seats": "O", "canChooseBeds": "N"}
@@ -94,7 +107,7 @@ def test_runner_sends_one_capability_checked_seat_payload():
         seat=SeatRelationPreference.from_value(["1A", "1F"]),
     )
 
-    assert runner._book_ticket(candidate(), {"O": passengers()}) is True
+    assert runner._book_ticket(candidate()) is BookingOutcome.SUCCESS
     assert client.preference_payload.choose_seats == "1A1F"
     assert client.preference_payload.seat_detail_type == "000"
     assert any(event.kind == "preference_applied" for event in runner.events)
@@ -109,7 +122,7 @@ def test_queue_log_does_not_expose_left_ticket(caplog):
     runner = make_runner(client)
 
     with caplog.at_level(logging.INFO):
-        assert runner._book_ticket(candidate(), {"O": passengers()}) is True
+        assert runner._book_ticket(candidate()) is BookingOutcome.SUCCESS
 
     assert secret not in caplog.text
     assert "当前队列人数: 2" in caplog.text
@@ -125,7 +138,7 @@ def test_no_seat_never_reuses_the_o_code_as_a_physical_seat_preference():
         seat=SeatRelationPreference.from_value(["1A", "1F"]),
     )
 
-    assert runner._book_ticket(candidate("无座", "O"), {"O": passengers()}) is True
+    assert runner._book_ticket(candidate("无座", "O")) is BookingOutcome.SUCCESS
     assert client.preference_payload.choose_seats == ""
     assert not any(event.kind == "preference_fallback" for event in runner.events)
 
@@ -149,7 +162,7 @@ def test_mixed_preferences_apply_only_to_each_actual_candidate(train, label, cod
     runner = make_runner(client, seat=SeatRelationPreference.from_value(["1A", "1F"]), berth=BerthPreference(lower=2))
     selected = candidate(label, code)
     selected["ticket"]["station_train_code"] = train
-    assert runner._book_ticket(selected, {code: passengers()}) is True
+    assert runner._book_ticket(selected) is BookingOutcome.SUCCESS
     assert client.preference_payload.choose_seats == choose_seats
     assert client.preference_payload.seat_detail_type == seat_detail
     assert client.preference_payload.warnings == ()
@@ -165,7 +178,7 @@ def test_mixed_preferences_apply_only_to_each_actual_candidate(train, label, cod
 def test_applicable_runtime_capability_denial_keeps_fallback_warning(label, code, expected_warning):
     client = FakeBookingClient(OrderCapabilities())
     runner = make_runner(client, seat=SeatRelationPreference.from_value(["1A", "1F"]), berth=BerthPreference(lower=2))
-    assert runner._book_ticket(candidate(label, code), {code: passengers()}) is True
+    assert runner._book_ticket(candidate(label, code)) is BookingOutcome.SUCCESS
     assert client.preference_payload.choose_seats == ""
     assert client.preference_payload.seat_detail_type == "000"
     assert len(client.preference_payload.warnings) == 1
@@ -181,7 +194,7 @@ def test_unknown_queue_result_stops_instead_of_trying_another_order():
     runner = make_runner(client, attempts=1)
 
     with pytest.raises(AppError, match="避免重复下单"):
-        runner._book_ticket(candidate(), {"O": passengers()})
+        runner._book_ticket(candidate())
 
 
 def test_cancel_before_irreversible_confirm_never_sends_confirm_request():
@@ -190,7 +203,7 @@ def test_cancel_before_irreversible_confirm_never_sends_confirm_request():
     client.after_queue = runner.cancel_token.cancel
 
     with pytest.raises(RunCancelled, match="任务已取消"):
-        runner._book_ticket(candidate(), {"O": passengers()})
+        runner._book_ticket(candidate())
     assert client.preference_payload is None
 
 
@@ -200,7 +213,7 @@ def test_cancel_after_confirm_reports_an_unknown_submitted_order():
     client.after_confirm = runner.cancel_token.cancel
 
     with pytest.raises(AppError, match="订单已提交排队"):
-        runner._book_ticket(candidate(), {"O": passengers()})
+        runner._book_ticket(candidate())
     assert client.preference_payload is not None
 
 
@@ -216,7 +229,7 @@ def test_malformed_init_dc_terminates_instead_of_trying_queue_or_another_candida
     runner = make_runner(client)
 
     with pytest.raises(ResponseFormatError, match="initDc 返回"):
-        runner._book_ticket(candidate(), {"O": passengers()})
+        runner._book_ticket(candidate())
 
 
 def test_run_stops_after_first_candidate_init_dc_format_error_without_trying_second():
@@ -237,7 +250,6 @@ def test_run_stops_after_first_candidate_init_dc_format_error_without_trying_sec
     runner.client = SimpleNamespace(ensure_login=lambda: None)
     runner._phase = lambda *_args, **_kwargs: None
     runner._select_passengers = lambda: []
-    runner._prepare_passengers_by_seat_code = lambda _passengers: {}
     runner._resolve_target_start = lambda: None
     runner._wait_for_query_start = lambda _target: None
     runner._should_stop = lambda: False
@@ -248,7 +260,7 @@ def test_run_stops_after_first_candidate_init_dc_format_error_without_trying_sec
     runner._round_candidates = lambda _target: iter([first, second])
     attempted: list[str] = []
 
-    def fail_init_format(candidate, _prepared):
+    def fail_init_format(candidate):
         attempted.append(candidate["ticket"]["station_train_code"])
         raise ResponseFormatError("initDc 返回格式无效；尚未进入确认排队，本次任务已安全停止")
 
@@ -291,6 +303,8 @@ def test_check_order_format_error_does_not_queue_or_try_a_second_candidate():
         berth_preference=BerthPreference(),
         order_wait_attempts=1,
         order_wait_interval_seconds=0.001,
+        passenger_names=["测试甲", "测试乙"],
+        passenger_ticket_types={},
     )
     runner.cancel_token = CancellationToken()
     runner.event_sink = None
@@ -299,7 +313,6 @@ def test_check_order_format_error_does_not_queue_or_try_a_second_candidate():
     runner.client = client
     runner._phase = lambda *_args, **_kwargs: None
     runner._select_passengers = lambda: []
-    runner._prepare_passengers_by_seat_code = lambda _passengers: {"O": passengers()}
     runner._resolve_target_start = lambda: None
     runner._wait_for_query_start = lambda _target: None
     runner._should_stop = lambda: False

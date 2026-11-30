@@ -124,7 +124,7 @@ def test_independent_worker_never_creates_ticket_runner(qtbot, monkeypatch, mode
         def ensure_login(self, check_first=True):
             calls.append(("login", check_first))
 
-        def get_passengers(self):
+        def list_passengers(self):
             calls.append("contacts")
             return [{"passenger_name": "测试甲", "passenger_type": "3", "passenger_id_no": "PRIVATE"}]
 
@@ -253,7 +253,7 @@ def test_stopping_real_async_contact_fetch_discards_late_event_and_result(main_w
         def ensure_login(self, **_kwargs):
             pytest.fail("Refreshing contacts must not open QR login")
 
-        def get_passengers(self):
+        def list_passengers(self):
             started.set()
             assert release.wait(3)
             # Simulate an in-flight response arriving after Stop was clicked.

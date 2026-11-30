@@ -39,7 +39,7 @@ def run_connection(monkeypatch, mode, *, valid=True, contact_error=None, login_e
                 raise login_error
             return True
 
-        def get_passengers(self):
+        def list_passengers(self):
             calls.append("contacts")
             if cancel_on_read:
                 token.cancel()

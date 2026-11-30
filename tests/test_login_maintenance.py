@@ -90,8 +90,6 @@ def make_runner(monkeypatch, *, start=TARGET - 400, pre_query=2, checks=(True,),
 
     runner.client = SimpleNamespace(check_session=check_session, ensure_login=ensure_login)
     runner._select_passengers = select
-    runner._prepare_passengers_by_seat_code = lambda passengers: {"O": passengers}
-    runner._prepared_passengers = {"O": [{"old_account": True}]}
     return runner
 
 
@@ -133,7 +131,7 @@ def test_automatic_expiry_relogs_and_rebuilds_passenger_credentials(monkeypatch)
     runner = make_runner(monkeypatch, checks=(False,))
     wait(runner)
     assert len(runner.check_calls) == len(runner.login_calls) == len(runner.reloads) == 1
-    assert runner._prepared_passengers == {"O": [{"new_account": True}]}
+    assert not hasattr(runner, "_prepared_passengers")
 
 
 def test_qr_expiry_stays_paused_until_manual_login_without_losing_target(monkeypatch):

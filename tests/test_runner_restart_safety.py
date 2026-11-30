@@ -1,3 +1,4 @@
+from ticket_app.timezone import BEIJING
 from ticket_app.cart import CartItem
 """Offline cancellation, order disposition, and fixed deadline regressions."""
 
@@ -9,11 +10,11 @@ import requests
 
 from ticket_app.configuration import AppError, PreparedPassengerSet, ResponseFormatError
 from ticket_app.preferences import BerthPreference, OrderCapabilities, OrderCheckResult, SeatRelationPreference
-from ticket_app.runner import TicketRunner
+from ticket_app.runner import BookingOutcome, TicketRunner
 from ticket_app.runtime import CancellationToken, RunCancelled
 
 
-NOW = datetime(2030, 1, 2, 12, 0, 0)
+NOW = datetime(2030, 1, 2, 12, 0, 0, tzinfo=BEIJING)
 
 
 @pytest.fixture(autouse=True)
@@ -59,12 +60,24 @@ class BookingClient:
     def __init__(self):
         self.calls = []
         self.hook = lambda _stage: None
+        self.session_valid = True
+        self.booking_passengers = [{"passenger_name": "测试旅客", "passenger_type": "1",
+                                    "passenger_id_type_code": "1", "passenger_id_no": "ID",
+                                    "mobile_no": "PHONE"}]
         self.confirm_result = (True, "OK")
         self.wait_result = (True, {"orderId": "MOCK-ORDER"})
 
     def _visit(self, stage):
         self.calls.append(stage)
         self.hook(stage)
+
+    def check_session(self):
+        self._visit("checkUser")
+        return self.session_valid
+
+    def get_booking_passengers(self, token):
+        self._visit("passengers")
+        return self.booking_passengers
 
     def submit_order_request(self, ticket):
         self._visit("submit")
@@ -96,6 +109,7 @@ def booking_runner():
     runner.cfg = SimpleNamespace(
         seat_relation_preference=SeatRelationPreference(), berth_preference=BerthPreference(),
         order_wait_attempts=1, order_wait_interval_seconds=0.01, perf_log=False, stop_at="",
+        passenger_names=["测试旅客"], passenger_ticket_types={},
     )
     runner.clock = Clock()
     runner.cancel_token = VirtualToken(runner.clock)
@@ -109,16 +123,16 @@ def book(runner):
     return runner._book_ticket({
         "ticket": {"station_train_code": "G1", "query_date": "2030-01-02", "left_ticket": "mock-left"},
         "seat_label": "二等座", "seat_type": "O", "found_perf": None,
-    }, {"O": PreparedPassengerSet([{}], "mock-passenger", "mock-old")})
+    })
 
 
-@pytest.mark.parametrize("stage", ["submit", "init", "check", "count"])
+@pytest.mark.parametrize("stage", ["checkUser", "submit", "init", "passengers", "check", "count"])
 def test_cancellation_between_preparation_requests_never_sends_later_request(stage):
     runner = booking_runner()
     runner.client.hook = lambda current: runner.cancel_token.cancel() if current == stage else None
     with pytest.raises(RunCancelled):
         book(runner)
-    sequence = ["submit", "init", "check", "count"]
+    sequence = ["checkUser", "submit", "init", "passengers", "check", "count"]
     assert runner.client.calls == sequence[:sequence.index(stage) + 1]
     assert runner.order_state == "safe"
     assert runner.safe_to_restart
@@ -128,7 +142,7 @@ def test_confirm_and_queue_states_are_set_before_their_network_calls():
     runner = booking_runner()
     states = []
     runner.client.hook = lambda stage: states.append((stage, runner.order_state, runner.safe_to_restart))
-    assert book(runner)
+    assert book(runner) is BookingOutcome.SUCCESS
     assert ("confirm", "confirm_sent", False) in states
     assert ("wait", "queued", False) in states
     assert runner.order_state == "success"
@@ -192,7 +206,7 @@ def test_cancelled_pending_queue_reply_blocks_restart():
 def test_cancel_while_queue_reply_contains_success_preserves_success():
     runner = booking_runner()
     runner.client.hook = lambda stage: runner.cancel_token.cancel() if stage == "wait" else None
-    assert book(runner)
+    assert book(runner) is BookingOutcome.SUCCESS
     assert runner.cancel_token.is_cancelled
     assert runner.order_state == "success"
     assert not runner.safe_to_restart
@@ -215,32 +229,31 @@ def test_success_survives_a_late_event_sink_failure():
     assert runner.order_state == "success"
 
 
-def test_explicit_confirmation_rejection_is_safe_even_if_cancel_arrived_with_reply():
+def test_confirmation_submit_false_is_unknown_and_not_safe():
     runner = booking_runner()
-    runner.client.confirm_result = (False, "余票不足")
-    runner.client.hook = lambda stage: runner.cancel_token.cancel() if stage == "confirm" else None
-    assert book(runner) is False
-    assert runner.order_state == "safe"
-    assert runner.safe_to_restart
+    runner.client.confirm_result = (False, "submitStatus=false")
+    assert book(runner) is BookingOutcome.REVIEW
+    assert runner.order_state == "unknown"
+    assert not runner.safe_to_restart
 
 
 @pytest.mark.parametrize("ok", [True, False])
-def test_explicit_terminal_queue_failure_is_safe(ok):
+def test_terminal_queue_message_requires_manual_review(ok):
     runner = booking_runner()
     runner.client.wait_result = (ok, {"msg": "出票失败，余票不足"})
-    assert book(runner) is False
-    assert runner.order_state == "safe"
-    assert runner.safe_to_restart
+    assert book(runner) is BookingOutcome.REVIEW
+    assert runner.order_state == "unknown"
+    assert not runner.safe_to_restart
 
 
 @pytest.mark.parametrize("ok", [True, False])
-def test_explicit_student_rejection_after_queue_can_be_corrected_safely(ok):
+def test_student_message_after_queue_is_not_proof_of_no_order(ok):
     runner = booking_runner()
     runner.client.wait_result = (ok, {"msg": "学生优惠次数已用完"})
     with pytest.raises(AppError, match="修改相应乘车人票种"):
         book(runner)
-    assert runner.order_state == "safe"
-    assert runner.safe_to_restart
+    assert runner.order_state == "unknown"
+    assert not runner.safe_to_restart
 
 
 @pytest.mark.parametrize("result", [(True, {"waitTime": -100}), (False, {"msg": "系统繁忙"})])
@@ -262,6 +275,7 @@ def full_runner(*, now=NOW, stop_at="", start_at=""):
         query_interval_seconds=1, hot_query_interval_seconds=1, hot_window_seconds=5,
         max_retries=2, cart_items=[CartItem("北京西", "郑州东", "all", "", "二等座")],
         train_date="2030-01-03", perf_log=False,
+        passenger_names=["测试旅客"], passenger_ticket_types={},
     )
     runner.client.ensure_login = lambda **_kwargs: None
     runner.client.check_session = lambda: True
@@ -384,7 +398,7 @@ def test_deadline_passed_during_preparation_prevents_irreversible_confirm():
     runner.client.hook = slow_count
     with pytest.raises(RunCancelled, match="停止时间"):
         book(runner)
-    assert runner.client.calls == ["submit", "init", "check", "count"]
+    assert runner.client.calls == ["checkUser", "submit", "init", "passengers", "check", "count"]
     assert runner.order_state == "safe"
     assert runner.safe_to_restart
 
@@ -407,7 +421,7 @@ def test_stop_time_does_not_discard_a_confirmed_order_result():
             runner.clock.current += timedelta(seconds=3)
 
     runner.client.hook = slow_confirm
-    assert book(runner)
+    assert book(runner) is BookingOutcome.SUCCESS
     assert runner.order_state == "success"
     assert not runner.safe_to_restart
 
@@ -418,3 +432,160 @@ def test_expired_query_wait_returns_deadline_code_instead_of_user_cancel_code():
     runner = full_runner(stop_at="12:00:05")
     runner.cancel_token.cancel()
     assert runner.run() == 130
+
+
+def test_booking_uses_token_endpoint_after_init_and_ignores_management_rows():
+    runner = booking_runner()
+    runner.client.list_passengers = lambda: [{
+        "passenger_name": "测试旅客", "passenger_type": "1", "passenger_id_type_code": "1",
+        "passenger_id_no": "MANAGEMENT-ID", "mobile_no": "PHONE",
+    }]
+    def booking(token):
+        runner.client.calls.append("passengers")
+        return [{
+            "passenger_name": "测试旅客", "passenger_type": "1", "passenger_id_type_code": "1",
+            "passenger_id_no": "BOOKING-ID", "mobile_no": "PHONE", "allEncStr": "BOOKING-ENC",
+        }]
+
+    runner.client.get_booking_passengers = booking
+    seen = {}
+
+    def check(passengers, token):
+        seen["token"] = token
+        seen["ids"] = [row["passenger_id_no"] for row in passengers.passengers]
+        return OrderCheckResult(True, "OK", OrderCapabilities())
+
+    runner.client.check_order_info = check
+    assert book(runner) is BookingOutcome.SUCCESS
+    assert runner.client.calls.index("passengers") > runner.client.calls.index("init")
+    assert seen == {"token": "mock-token", "ids": ["BOOKING-ID"]}
+
+
+def test_init_response_error_before_booking_passengers_is_safe():
+    runner = booking_runner()
+    runner.client.init_dc = lambda: (_ for _ in ()).throw(ResponseFormatError("mock malformed initDc"))
+    with pytest.raises(ResponseFormatError):
+        book(runner)
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart
+    assert "passengers" not in runner.client.calls
+    assert "check" not in runner.client.calls
+
+
+def test_booking_passenger_response_error_is_safe_and_stops_before_check():
+    runner = booking_runner()
+    runner.client.get_booking_passengers = lambda _token: (_ for _ in ()).throw(
+        ResponseFormatError("mock malformed contacts"))
+    with pytest.raises(ResponseFormatError):
+        book(runner)
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart
+    assert "check" not in runner.client.calls
+    assert "count" not in runner.client.calls
+
+
+def test_missing_configured_booking_passenger_is_safe():
+    runner = booking_runner()
+    runner.client.booking_passengers = [{
+        "passenger_name": "别人", "passenger_type": "1", "passenger_id_type_code": "1",
+        "passenger_id_no": "ID", "mobile_no": "PHONE",
+    }]
+    with pytest.raises(AppError, match="乘车人不存在"):
+        book(runner)
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart
+    assert "check" not in runner.client.calls
+
+
+def test_invalid_session_before_submit_stops_safely():
+    runner = booking_runner()
+    runner.client.session_valid = False
+    with pytest.raises(AppError, match="登录状态"):
+        book(runner)
+    assert runner.client.calls == ["checkUser"]
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart
+
+
+def test_session_check_transport_error_before_submit_stops_safely():
+    runner = booking_runner()
+    runner.client.check_session = lambda: (_ for _ in ()).throw(requests.Timeout("mock timeout"))
+    with pytest.raises(AppError, match="提交前登录状态检查失败"):
+        book(runner)
+    assert "submit" not in runner.client.calls
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart
+
+
+def test_pre_confirm_response_error_can_restart_after_safe_failure():
+    runner = booking_runner()
+    runner.client.init_dc = lambda: (_ for _ in ()).throw(ResponseFormatError("mock malformed initDc"))
+    with pytest.raises(ResponseFormatError):
+        book(runner)
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart
+    runner.client.init_dc = lambda: ("mock-token", {"leftTicketStr": "mock-left"})
+    assert book(runner) is BookingOutcome.SUCCESS
+
+
+def test_unknown_cannot_downgrade_to_safe():
+    runner = booking_runner()
+    runner._order_state = "unknown"
+    runner._set_order_state("safe")
+    assert runner.order_state == "unknown"
+    assert not runner.safe_to_restart
+
+
+def test_confirm_sent_cannot_return_safe():
+    runner = booking_runner()
+    runner._set_order_state("confirm_sent")
+    runner._set_order_state("safe")
+    assert runner.order_state == "confirm_sent"
+    assert not runner.safe_to_restart
+
+
+def test_queued_cannot_return_safe():
+    runner = booking_runner()
+    runner._set_order_state("confirm_sent")
+    runner._set_order_state("queued")
+    runner._set_order_state("safe")
+    assert runner.order_state == "queued"
+    assert not runner.safe_to_restart
+
+
+def test_success_is_terminal_and_valid_progression_is_allowed():
+    runner = booking_runner()
+    runner._set_order_state("confirm_sent")
+    runner._set_order_state("queued")
+    runner._set_order_state("unknown")
+    runner._set_order_state("success")
+    assert runner.order_state == "success"
+    runner._set_order_state("safe")
+    assert runner.order_state == "success"
+    assert not runner.safe_to_restart
+
+
+def test_submit_request_rejection_continues_next_candidate():
+    runner = booking_runner()
+    runner.client.submit_order_request = lambda ticket: (False, "余票不足")
+    assert book(runner) is BookingOutcome.CONTINUE
+    assert "init" not in runner.client.calls
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart
+
+
+def test_check_order_info_typed_failure_stops_whole_task():
+    runner = booking_runner()
+    runner.client.check_order_info = lambda *args: OrderCheckResult(False, "订单信息不通过", OrderCapabilities())
+    assert book(runner) is BookingOutcome.STOPPED
+    assert "count" not in runner.client.calls
+    assert "confirm" not in runner.client.calls
+    assert runner.order_state == "safe"
+
+
+def test_get_queue_count_typed_failure_stops_before_confirm():
+    runner = booking_runner()
+    runner.client.get_queue_count = lambda *args: (False, "排队信息不通过")
+    assert book(runner) is BookingOutcome.STOPPED
+    assert "confirm" not in runner.client.calls
+    assert runner.order_state == "safe"

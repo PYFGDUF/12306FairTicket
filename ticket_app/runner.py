@@ -1,6 +1,7 @@
 import logging
 import time
 from datetime import datetime, timedelta
+from enum import Enum
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import requests
@@ -18,6 +19,24 @@ from .configuration import SHARED_BERTH_CODES
 
 class _StopDeadlineReached(RunCancelled):
     """The run's fixed STOP_AT elapsed before an irreversible confirmation."""
+
+
+class BookingOutcome(str, Enum):
+    """Outcome of one candidate, deliberately separate from order disposition."""
+
+    CONTINUE = "continue"
+    STOPPED = "stopped"
+    REVIEW = "review"
+    SUCCESS = "success"
+
+
+_ORDER_TRANSITIONS = {
+    "safe": {"confirm_sent"},
+    "confirm_sent": {"queued", "unknown", "success"},
+    "queued": {"unknown", "success"},
+    "unknown": {"success"},
+    "success": set(),
+}
 
 
 class _DeadlineToken:
@@ -91,10 +110,18 @@ class TicketRunner:
         return self.order_state == "safe"
 
     def _set_order_state(self, state: str) -> None:
-        # A late cancellation or a failing UI callback must never erase proof
-        # of an actual order. Unknown confirmations also block new attempts.
-        if self.order_state != "success":
-            self._order_state = state
+        # success is terminal. Once the final confirmation is sent, there is no
+        # safe state again: only queued/unknown/success are reachable.
+        current = self.order_state
+        if current == state:
+            return
+        if current == "success":
+            return
+        if state not in _ORDER_TRANSITIONS.get(current, set()):
+            logging.warning("拒绝订单状态迁移: %s -> %s", current, state)
+            return
+        self._order_state = state
+        emit_event(self.event_sink, "order_state", "订单状态检查点", order_state=state)
 
     def run(self) -> int:
         try:
@@ -103,7 +130,7 @@ class TicketRunner:
             return result
         except _StopDeadlineReached:
             logging.info("已到 STOP_AT，任务结束")
-            self._phase("stopped", "已到停止时间")
+            self._phase("stopped", "已到停止时间", reason="stop_deadline")
             emit_event(self.event_sink, "finished", "已到停止时间", exit_code=1)
             return 1
         except RunCancelled:
@@ -114,6 +141,15 @@ class TicketRunner:
         except Exception as exc:
             emit_event(self.event_sink, "error", str(exc), exception_type=type(exc).__name__)
             raise
+
+    def request_new_qr(self) -> None:
+        """Ask the running task for a fresh QR code without stopping it.
+
+        Only meaningful while the task is inside the login step; safe to call at any
+        time, since the request stays pending until the login loop reads it.
+        """
+
+        self.client.request_new_qr()
 
     def _run(self) -> int:
         if not self.safe_to_restart:
@@ -134,12 +170,11 @@ class TicketRunner:
         self.client.ensure_login()
         self.cancel_token.checkpoint()
         self._last_login_check_monotonic = time.monotonic()
-        selected_passengers = self._select_passengers() if self.cfg.auto_submit else []
-        self._prepared_passengers = self._prepare_passengers_by_seat_code(selected_passengers) if self.cfg.auto_submit else {}
+        if self.cfg.auto_submit:
+            self._select_passengers()
         target_start = self._resolve_target_start()
         self._wait_for_query_start(target_start)
         self._safe_checkpoint()
-        prepared_passengers = self._prepared_passengers
         self._maintenance_available(False, clear_pending=True)
         self._phase("querying", "开始查询余票")
         cart = self.cfg.cart_items
@@ -154,7 +189,7 @@ class TicketRunner:
             self.cancel_token.checkpoint()
             if self._should_stop():
                 logging.info("已到 STOP_AT，任务结束")
-                emit_event(self.event_sink, "phase", "已到停止时间", phase="stopped")
+                emit_event(self.event_sink, "phase", "已到停止时间", phase="stopped", reason="stop_deadline")
                 return 1
             logging.info("第 %s/%s 轮查询余票...", attempt, self.cfg.max_retries)
             emit_event(
@@ -199,10 +234,16 @@ class TicketRunner:
                 )
                 if not self.cfg.auto_submit:
                     continue
-                if self._book_ticket(candidate, prepared_passengers):
+                outcome = self._book_ticket(candidate)
+                if outcome is BookingOutcome.SUCCESS:
                     return 0
-                if not self.safe_to_restart:
-                    raise AppError("订单状态尚未确认，整车任务已停止；请到 12306 官方订单页核对")
+                if outcome is BookingOutcome.CONTINUE:
+                    if not self.safe_to_restart:
+                        raise AppError("订单状态尚未确认，整车任务已停止；请到 12306 官方订单页核对")
+                    continue
+                if outcome is BookingOutcome.STOPPED:
+                    raise AppError("当前候选未能完成最终确认，任务已安全停止；请核对官方未完成订单后重新开始")
+                raise AppError("订单状态尚未确认，整车任务已停止；请到 12306 官方订单页核对")
             _perf_log(self.cfg, "本轮查票总耗时 %.1fms，候选 %s 个", _elapsed_ms(query_start), candidate_count)
         logging.info("已达到最大重试次数，任务结束")
         emit_event(self.event_sink, "phase", "已达到最大重试次数", phase="stopped")
@@ -216,7 +257,7 @@ class TicketRunner:
 
     def _select_passengers(self) -> List[Dict[str, Any]]:
         self.cancel_token.checkpoint()
-        passengers = self.client.get_passengers()
+        passengers = self.client.list_passengers()
         selected = select_passengers(passengers, self.cfg.passenger_names,
                                      getattr(self.cfg, "passenger_ticket_types", None))
         logging.info("已选择乘车人: %s", "、".join(self.cfg.passenger_names))
@@ -228,20 +269,15 @@ class TicketRunner:
         )
         return selected
 
-    def _prepare_passengers_by_seat_code(self, passengers: List[Dict[str, Any]]) -> Dict[str, PreparedPassengerSet]:
-        submit_codes = {spec.submit_code for spec in SEAT_SPECS.values() if spec.submit_code}
-        submit_codes.update({"O", "1"})
-        prepared: Dict[str, PreparedPassengerSet] = {}
-        for submit_code in submit_codes:
-            passenger_copies = []
-            for passenger in passengers:
-                passenger_copy = passenger.copy()
-                passenger_copy["seat_type"] = submit_code
-                passenger_copies.append(passenger_copy)
-            passenger_ticket_str, old_passenger_str = _build_passenger_strings(passenger_copies)
-            prepared[submit_code] = PreparedPassengerSet(passenger_copies, passenger_ticket_str, old_passenger_str)
-        _perf_log(self.cfg, "已预生成 %s 种座席乘车人提交字符串", len(prepared))
-        return prepared
+    @staticmethod
+    def _prepare_passengers(passengers: List[Dict[str, Any]], seat_type: str) -> PreparedPassengerSet:
+        passenger_copies = []
+        for passenger in passengers:
+            passenger_copy = passenger.copy()
+            passenger_copy["seat_type"] = seat_type
+            passenger_copies.append(passenger_copy)
+        passenger_ticket_str, old_passenger_str = _build_passenger_strings(passenger_copies)
+        return PreparedPassengerSet(passenger_copies, passenger_ticket_str, old_passenger_str)
 
     def _resolve_target_start(self) -> Optional[datetime]:
         return _resolve_schedule_time(self.cfg.start_at, self.clock.now())
@@ -399,8 +435,8 @@ class TicketRunner:
         self._safe_checkpoint()
         # QR login can switch accounts: never retain the previous account's
         # passenger credentials or already generated submission strings.
-        selected = self._select_passengers() if self.cfg.auto_submit else []
-        self._prepared_passengers = self._prepare_passengers_by_seat_code(selected) if self.cfg.auto_submit else {}
+        if self.cfg.auto_submit:
+            self._select_passengers()
         self._login_required = False
         # A replacement QR login can consume the entire remaining countdown;
         # calibrate again once it completes, even if an earlier sync ran.
@@ -571,13 +607,28 @@ class TicketRunner:
         return {"ticket": ticket, "seat_label": seat_label,
                 "seat_type": _resolve_submit_seat_code(seat_label, ticket), "stock": stock}
 
-    def _book_ticket(self, candidate: Dict[str, Any], prepared_passengers: Dict[str, PreparedPassengerSet]) -> bool:
+    def _book_ticket(self, candidate: Dict[str, Any]) -> BookingOutcome:
         if not self.safe_to_restart:
             raise AppError("已有已提交或待核对的订单，不能重复下单；请到 12306 官方订单页核对")
         self._safe_checkpoint()
         ticket = candidate["ticket"]
         seat_type = candidate["seat_type"]
-        passengers = prepared_passengers[seat_type]
+        if getattr(self, "preflight", None) and not self.preflight(candidate):
+            return BookingOutcome.CONTINUE
+        self._safe_checkpoint()
+
+        # Final session check before reserving anything. A false or ambiguous
+        # result stops safely without submitting anything.
+        try:
+            session_valid = self.client.check_session()
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            raise AppError("提交前登录状态检查失败，未提交订单；请稍后重试") from exc
+        if not session_valid:
+            raise AppError("登录状态已失效，未提交订单；请重新扫码登录")
+        self._safe_checkpoint()
+
         submit_start = time.perf_counter()
         found_perf = candidate.get("found_perf")
         if isinstance(found_perf, float):
@@ -595,27 +646,65 @@ class TicketRunner:
         if not ok:
             self._check_student_rejection(message)
             logging.warning("提交订单请求失败: %s", message)
-            return False
+            return BookingOutcome.CONTINUE
         self._safe_checkpoint()
+
+        # initDc establishes the confirmation context; no order is final yet.
         try:
             step_start = time.perf_counter()
             token, ticket_info = self.client.init_dc()
             _perf_log(self.cfg, "initDc 耗时 %.1fms", _elapsed_ms(step_start))
-        except ResponseFormatError:
-            # A malformed initDc response leaves the server-side reservation
-            # state unknown. Do not continue to another candidate or queue.
+        except RunCancelled:
             raise
-        except AppError as exc:
-            logging.warning("初始化确认订单页失败: %s", exc)
-            return False
+        except Exception as exc:
+            logging.warning("初始化确认订单页失败: %s", type(exc).__name__)
+            self._set_order_state("safe")
+            raise
         self._safe_checkpoint()
+
+        # Booking passengers must come from the token-bearing booking endpoint,
+        # never from the passenger-management list.
+        try:
+            step_start = time.perf_counter()
+            booking_passengers = self.client.get_booking_passengers(token)
+            _perf_log(self.cfg, "getPassengerDTOs 耗时 %.1fms", _elapsed_ms(step_start))
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            logging.warning("读取购票乘车人失败: %s", type(exc).__name__)
+            self._set_order_state("safe")
+            raise
+        self._safe_checkpoint()
+
+        try:
+            selected_passengers = select_passengers(
+                booking_passengers,
+                self.cfg.passenger_names,
+                getattr(self.cfg, "passenger_ticket_types", None),
+            )
+            passengers = self._prepare_passengers(selected_passengers, seat_type)
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            logging.warning("购票乘车人匹配失败: %s", type(exc).__name__)
+            self._set_order_state("safe")
+            raise
+        self._safe_checkpoint()
+
         step_start = time.perf_counter()
-        check_result = self.client.check_order_info(passengers, token)
+        try:
+            check_result = self.client.check_order_info(passengers, token)
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            logging.warning("订单信息校验响应异常: %s", type(exc).__name__)
+            self._set_order_state("safe")
+            raise
         _perf_log(self.cfg, "checkOrderInfo 耗时 %.1fms", _elapsed_ms(step_start))
         if not check_result.success:
             self._check_student_rejection(check_result.message)
             logging.warning("订单信息校验失败: %s", check_result.message)
-            return False
+            return BookingOutcome.STOPPED
         self._safe_checkpoint()
         preference_seat_type = "WZ" if candidate["seat_label"] == "无座" else seat_type
         preference_payload = build_order_preference_payload(
@@ -630,12 +719,19 @@ class TicketRunner:
         )
         self._report_preference_payload(preference_payload)
         step_start = time.perf_counter()
-        ok, queue_data = self.client.get_queue_count(ticket, ticket_info, seat_type, token)
+        try:
+            ok, queue_data = self.client.get_queue_count(ticket, ticket_info, seat_type, token)
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            logging.warning("获取排队信息响应异常: %s", type(exc).__name__)
+            self._set_order_state("safe")
+            raise
         _perf_log(self.cfg, "getQueueCount 耗时 %.1fms", _elapsed_ms(step_start))
         if not ok:
             self._check_student_rejection(queue_data)
             logging.warning("获取排队信息失败: %s", queue_data)
-            return False
+            return BookingOutcome.STOPPED
         # ``ticket`` inside this response is a credential-like value used by
         # the next confirmation request. Never stringify the whole mapping.
         logging.info("排队信息已获取，当前队列人数: %s", queue_data.get("count", "--"))
@@ -655,7 +751,7 @@ class TicketRunner:
         self, candidate: Dict[str, Any], passengers: PreparedPassengerSet,
         ticket_info: Dict[str, Any], left_ticket: str, token: str,
         preference_payload: OrderPreferencePayload,
-    ) -> bool:
+    ) -> BookingOutcome:
         ticket = candidate["ticket"]
         step_start = time.perf_counter()
         ok, message = self.client.confirm_single_for_queue(
@@ -667,10 +763,11 @@ class TicketRunner:
         )
         _perf_log(self.cfg, "confirmSingleForQueue 耗时 %.1fms", _elapsed_ms(step_start))
         if not ok:
-            self._set_order_state("safe")
-            self._check_student_rejection(message)
-            logging.warning("确认排队失败: %s", message)
-            return False
+            # The final confirmation was already sent. submitStatus=false is
+            # not sufficient proof that no order was accepted, so stay unknown.
+            self._set_order_state("unknown")
+            logging.warning("确认排队返回失败，但无法可靠证明订单未被受理；转人工核对")
+            return BookingOutcome.REVIEW
         self._set_order_state("queued")
         logging.info("已提交排队，等待出票结果...")
         self._phase("queueing", "订单已提交，正在等待出票", seat_label=candidate["seat_label"],
@@ -687,12 +784,14 @@ class TicketRunner:
             if not ok:
                 message = str(result.get("msg", result))
                 if is_student_ticket_rejection(message):
-                    self._set_order_state("safe")
-                self._check_student_rejection(message)
+                    # Message text is not proof that no order exists.
+                    self._set_order_state("unknown")
+                    self._check_student_rejection(message)
                 if _is_terminal_order_failure(message):
-                    self._set_order_state("safe")
-                    logging.warning("出票失败，放弃当前候选票: %s", message)
-                    return False
+                    # Terminal wording is not structured proof of rejection.
+                    self._set_order_state("unknown")
+                    logging.warning("出票返回终止失败信息，无法可靠证明订单未被受理；转人工核对")
+                    return BookingOutcome.REVIEW
                 logging.warning("查询出票结果失败: %s", message)
                 self._wait_after_order_submission()
                 continue
@@ -711,14 +810,15 @@ class TicketRunner:
                     seat_label=candidate["seat_label"],
                     **self._candidate_context(candidate),
                 )
-                return True
+                return BookingOutcome.SUCCESS
             if is_student_ticket_rejection(message):
-                self._set_order_state("safe")
-            self._check_student_rejection(message)
+                # A message alone must not release a queued/unknown order.
+                self._set_order_state("unknown")
+                self._check_student_rejection(message)
             if _is_terminal_order_failure(message):
-                self._set_order_state("safe")
-                logging.warning("出票失败，放弃当前候选票: %s", message or f"waitTime={wait_time}")
-                return False
+                self._set_order_state("unknown")
+                logging.warning("出票返回终止失败信息，无法可靠证明订单未被受理；转人工核对")
+                return BookingOutcome.REVIEW
             if message:
                 logging.info("出票状态: %s", message)
             elif wait_time is not None:

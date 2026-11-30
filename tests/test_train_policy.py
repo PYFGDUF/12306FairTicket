@@ -4,10 +4,14 @@ from datetime import date, timedelta
 
 import pytest
 
+from ticket_app.cart import CartItem, validate_cart_items
 from ticket_app.configuration import AppConfig, AppError, SEAT_SPECS, preference_capabilities
 from ticket_app.gui.settings import DEFAULT_VALUES, build_app_config
 from ticket_app.gui.validation import validate_gui_mapping
+from ticket_app.helpers import _resolve_submit_seat_code
 from ticket_app.train_policy import (
+    HIGH_SPEED_PREFIXES,
+    TRAIN_CODE_PATTERN,
     classify_train_codes,
     normalize_train_codes,
 )
@@ -25,14 +29,42 @@ def config_values(*, seats=("二等座",), **updates):
 
 @pytest.mark.parametrize(("raw", "expected"), [
     ("g1，d2、C3", "high_speed"),
-    ("K123;Z99；T8\n1461", "conventional"),
-    ("G9\tK20", "all"),
+    ("X1,G1,T1,K1,D1,C1", "high_speed"),
+    ("K123;Z99；T8\n1461", "all"),
+    ("G9\tK20", "high_speed"),
+    ("G9\tV20", "all"),
+    ("N1;V1150;Z99;Y1;1461", "conventional"),
     (["1461"], "conventional"),
     ([], None), (";，\n\t", None), ("G", None),
     ("G1,not-a-train", None), (["G1；K2"], None),
 ])
 def test_classification_uses_shared_list_parser_and_rejects_incomplete_inputs(raw, expected):
     assert classify_train_codes(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "train_code",
+    ["X1", "G1", "T1", "K1", "D1", "C1", "S1", "N1", "N882", "V1150", "V290", "V6001", "Z99", "Y1", "Y1001", "1461"],
+)
+def test_reformed_train_codes_pass_format_and_cart_validation(train_code):
+    assert TRAIN_CODE_PATTERN.fullmatch(train_code)
+    assert validate_cart_items([CartItem("北京西", "郑州东", "specific", train_code, "二等座")], SEAT_SPECS) == []
+
+
+def test_pending_suburban_prefix_excluded():
+    assert "S" not in HIGH_SPEED_PREFIXES
+
+
+@pytest.mark.parametrize(
+    ("train_code", "expected"),
+    [
+        ("X1", "O"), ("T1", "O"), ("K1", "O"), ("G1", "O"), ("D1", "O"), ("C1", "O"),
+        ("x1", "O"), ("t1", "O"), ("k1", "O"),
+        ("N1", "1"), ("V1150", "1"), ("Z99", "1"), ("Y1", "1"), ("1461", "1"),
+    ],
+)
+def test_standing_ticket_submit_code_uses_reformed_prefixes(train_code, expected):
+    assert _resolve_submit_seat_code("无座", {"station_train_code": train_code}) == expected
 
 
 @pytest.mark.parametrize("separator", [",", "，", "、", ";", "；", "\n", "\r\n", "\t"])

@@ -29,7 +29,7 @@ def test_cancelled_connection_leaves_booking_idle_after_worker_releases_session(
         def check_session(self):
             return True
 
-        def get_passengers(self):
+        def list_passengers(self):
             entered.set()
             assert release.wait(3)
             return [{"passenger_name": "迟到结果", "passenger_type": "1"}]

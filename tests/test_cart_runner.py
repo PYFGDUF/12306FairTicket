@@ -1,3 +1,4 @@
+from ticket_app.timezone import BEIJING
 """No-network execution tests for ordered alternatives and shared query pacing."""
 
 from datetime import date, datetime, timedelta, timezone
@@ -7,6 +8,7 @@ import pytest
 import requests
 
 from ticket_app.cart import CartItem
+from ticket_app.runner import BookingOutcome
 from ticket_app.configuration import AppConfig, AppError, PreparedPassengerSet, ResponseFormatError, SEAT_SPECS
 from ticket_app.helpers import _format_queue_date
 from ticket_app.preferences import OrderCapabilities, OrderCheckResult
@@ -45,7 +47,7 @@ class VirtualClock:
         self.elapsed = 0.0
 
     def now(self):
-        return datetime(2030, 1, 2, 7) + timedelta(seconds=self.elapsed)
+        return datetime(2030, 1, 2, 7, tzinfo=BEIJING) + timedelta(seconds=self.elapsed)
 
     def sync(self, *_args):
         return True
@@ -70,8 +72,12 @@ class QuerySession:
         self.responses = responses
         self.clock = clock
         self.calls = []
+        self.page_loads = []
 
-    def get(self, url, *, params, timeout):
+    def get(self, url, *, params=None, timeout):
+        if url.endswith("/otn/leftTicket/init"):
+            self.page_loads.append(url)
+            return SimpleNamespace(json=lambda: {}, status_code=200)
         pair = (params["leftTicketDTO.from_station"], params["leftTicketDTO.to_station"])
         self.calls.append((pair, url.rsplit("/", 1)[-1], self.clock.elapsed))
         outcome = self.responses(pair, len(self.calls)) if callable(self.responses) else self.responses[pair]
@@ -98,7 +104,6 @@ def runner_for(monkeypatch, cart, responses, *, auto_submit=False, retries=1):
     runner.client.ensure_login = lambda: None
     runner._resolve_target_start = lambda: None
     runner._select_passengers = lambda: []
-    runner._prepare_passengers_by_seat_code = lambda _passengers: {}
     runner._resolve_query_routes()
     return runner, session, clock, events
 
@@ -127,6 +132,20 @@ def test_overlapping_any_train_entry_deduplicates_actual_seat_not_submit_code(mo
         ("G2", "二等座", "O", 1), ("G1", "二等座", "O", 2),
         ("G2", "无座", "O", 3), ("G2", "一等座", "M", 4)]
     assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("train_code", "expected_submit_code"),
+    [("X1", "O"), ("T1", "O"), ("K1", "O"), ("N1", "1"), ("V1150", "1"), ("Z99", "1")],
+)
+def test_standing_candidate_submit_code_across_reformed_prefixes(monkeypatch, train_code, expected_submit_code):
+    runner, _session, _clock, _events = runner_for(
+        monkeypatch, [item(train_code, "无座")], {PAIR_A: [row(train_code, stocks={"wz": "有"})]}
+    )
+    result = list(runner._round_candidates(None))
+    assert len(result) == 1
+    assert result[0]["train_code"] == train_code
+    assert result[0]["seat_type"] == expected_submit_code
 
 
 def test_same_actual_train_on_different_intervals_remains_two_candidates(monkeypatch):
@@ -238,7 +257,7 @@ def test_first_success_stops_before_querying_later_route(monkeypatch):
     runner, session, _clock, events = runner_for(monkeypatch,
         [item(), item("G2", pair="B")], {PAIR_A: [row()]}, auto_submit=True)
     attempted = []
-    runner._book_ticket = lambda candidate, _prepared: attempted.append(candidate) or True
+    runner._book_ticket = lambda candidate: attempted.append(candidate) or BookingOutcome.SUCCESS
     assert runner.run() == 0
     assert len(attempted) == len(session.calls) == 1
     candidate_event = next(e for e in events if e.kind == "candidate")
@@ -249,9 +268,9 @@ def test_first_success_stops_before_querying_later_route(monkeypatch):
 def test_unknown_order_stops_whole_cart_and_blocks_restart(monkeypatch):
     runner, session, _clock, _events = runner_for(monkeypatch,
         [item(), item("G2", pair="B")], {PAIR_A: [row()]}, auto_submit=True)
-    def uncertain(_candidate, _prepared):
-        runner._set_order_state("unknown")
-        return False
+    def uncertain(_candidate):
+        runner._order_state = "unknown"
+        return BookingOutcome.REVIEW
     runner._book_ticket = uncertain
     with pytest.raises(AppError, match="整车任务已停止"):
         runner.run()
@@ -277,7 +296,7 @@ def test_new_round_uses_fresh_response_tokens_even_after_safe_failure(monkeypatc
     runner, session, _clock, _events = runner_for(monkeypatch, [item()],
         lambda _pair, count: [row(secret=f"fresh-round-{count}")], auto_submit=True, retries=2)
     submitted_tokens = []
-    runner._book_ticket = lambda candidate, _prepared: submitted_tokens.append(candidate["ticket"]["secret_str"]) or False
+    runner._book_ticket = lambda candidate: submitted_tokens.append(candidate["ticket"]["secret_str"]) or BookingOutcome.CONTINUE
     assert runner.run() == 1
     assert submitted_tokens == ["fresh-round-1", "fresh-round-2"]
     assert len(session.calls) == 2
@@ -315,7 +334,8 @@ def test_full_order_path_submits_fresh_second_route_and_publishes_actual_segment
         {PAIR_A: [], PAIR_B: [row("G2", PAIR_B, seat_codes="I", stocks={"rw": "有"}, secret="second-route-secret")]},
         auto_submit=True)
     submitted = []
-    runner._prepare_passengers_by_seat_code = lambda _p: {"I": PreparedPassengerSet([{}], "I,fixture", "fixture")}
+    runner.client.check_session = lambda: True
+    runner.client.get_booking_passengers = lambda _token: [{"passenger_name": "测试旅客", "passenger_type": "1", "passenger_id_type_code": "1", "passenger_id_no": "ID", "mobile_no": "PHONE"}]
     runner.client.submit_order_request = lambda ticket: (submitted.append(ticket) or True, "OK")
     runner.client.init_dc = lambda: ("fixture-token", {"leftTicketStr": "fresh-left"})
     runner.client.check_order_info = lambda *_args: OrderCheckResult(True, "OK", OrderCapabilities())
@@ -398,3 +418,14 @@ def test_malformed_or_mismatched_order_date_stops_before_queue_request(monkeypat
     session.post = lambda *_args, **_kwargs: pytest.fail("Mismatched date must not query the queue")
     with pytest.raises(ResponseFormatError, match="乘车日期"):
         runner.client.get_queue_count(ticket, {"orderRequestDTO": {"train_date": server_date}}, "O", "fixture-token")
+
+
+def test_stopped_candidate_terminates_whole_cart(monkeypatch):
+    runner, session, _clock, _events = runner_for(monkeypatch,
+        [item(), item("G2", pair="B")], {PAIR_A: [row()]}, auto_submit=True)
+    runner._book_ticket = lambda candidate: BookingOutcome.STOPPED
+    with pytest.raises(AppError, match="安全停止"):
+        runner.run()
+    assert len(session.calls) == 1
+    assert runner.order_state == "safe"
+    assert runner.safe_to_restart

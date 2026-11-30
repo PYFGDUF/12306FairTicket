@@ -7,6 +7,7 @@ import pytest
 import requests
 
 from ticket_app.client import RailwayClient
+from ticket_app.runner import BookingOutcome
 from ticket_app.configuration import AppError, PreparedPassengerSet, ResponseFormatError
 from ticket_app.preferences import OrderPreferencePayload
 
@@ -48,16 +49,33 @@ def confirm(client):
     )
 
 
-@pytest.mark.parametrize("payload,message", [
-    ({"status": False, "messages": ["余票不足"]}, "余票不足"),
-    ({"status": False, "data": None, "message": "明确拒绝"}, "明确拒绝"),
-    ({"status": False, "data": ["unrelated"], "message": "明确拒绝"}, "明确拒绝"),
-    ({"status": True, "data": {"submitStatus": False, "errMsg": "学生优惠次数已用完"}}, "学生优惠次数已用完"),
-])
-def test_only_explicit_boolean_rejections_return_false(payload, message):
-    client = client_for(payload)
-    assert confirm(client) == (False, message)
+def test_submit_status_false_is_unknown_not_explicit_rejection():
+    client = client_for({"status": True, "data": {"submitStatus": False, "errMsg": "学生优惠次数已用完"}})
+    with pytest.raises(ResponseFormatError, match="submitStatus=false"):
+        confirm(client)
     assert client.session.post.call_count == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"status": False, "messages": ["余票不足"]},
+    {"status": False, "data": None, "message": "明确拒绝"},
+    {"status": False, "data": ["unrelated"], "message": "明确拒绝"},
+])
+def test_top_level_status_false_is_not_explicit_rejection(payload):
+    with pytest.raises(ResponseFormatError, match="status=false"):
+        confirm(client_for(payload))
+
+
+def test_status_false_confirmation_keeps_runner_unknown_not_safe():
+    from test_runner_restart_safety import book, booking_runner
+
+    client = client_for({"status": False, "messages": ["余票不足"]})
+    runner = booking_runner()
+    runner.client.confirm_single_for_queue = client.confirm_single_for_queue
+    with pytest.raises(ResponseFormatError, match="status=false"):
+        book(runner)
+    assert runner.order_state == "unknown"
+    assert not runner.safe_to_restart
 
 
 def test_explicit_success_preserves_order_preference_submission():
@@ -109,6 +127,7 @@ def test_http_error_cannot_be_treated_as_a_rejection_even_with_false_json(status
 @pytest.mark.parametrize("payload", [
     {}, {"status": 0}, {"status": True}, {"status": True, "data": []},
     {"status": True, "data": {"submitStatus": "false"}},
+    {"status": True, "data": {"submitStatus": False}},
 ])
 def test_malformed_real_client_acknowledgement_keeps_runner_restart_blocked(payload):
     from test_runner_restart_safety import book, booking_runner
@@ -175,15 +194,15 @@ def test_malformed_queue_acknowledgement_cannot_release_runner_for_another_order
     {"status": False, "messages": ["出票失败，余票不足"]},
     {"status": False, "data": {"errMsg": "出票失败，余票不足"}},
 ])
-def test_explicit_typed_queue_failure_still_allows_next_candidate(payload):
+def test_terminal_queue_message_requires_review_not_next_candidate(payload):
     from test_runner_restart_safety import book, booking_runner
 
     client = client_for(payload)
     runner = booking_runner()
     runner.client.query_order_wait_time = client.query_order_wait_time
-    assert book(runner) is False
-    assert runner.order_state == "safe"
-    assert runner.safe_to_restart
+    assert book(runner) is BookingOutcome.REVIEW
+    assert runner.order_state == "unknown"
+    assert not runner.safe_to_restart
 
 
 @pytest.mark.parametrize("field,value", [
@@ -221,6 +240,6 @@ def test_typed_queue_success_retains_the_actual_order():
     client = client_for({"status": True, "data": {"orderId": "MOCK-CONFIRMED", "waitTime": -1}})
     runner = booking_runner()
     runner.client.query_order_wait_time = client.query_order_wait_time
-    assert book(runner)
+    assert book(runner) is BookingOutcome.SUCCESS
     assert runner.order_state == "success"
     assert not runner.safe_to_restart

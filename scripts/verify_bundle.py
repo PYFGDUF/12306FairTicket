@@ -39,6 +39,7 @@ def verify(exe: Path, source_root: Path = ROOT) -> dict:
             raise ValueError(f"Embedded module differs from source: {name}")
         checked.append(name)
     required = {"ticket_app.cart", "ticket_app.client", "ticket_app.runner", "ticket_app.configuration",
+                "ticket_app.timezone", "ticket_app.train_policy",
                 "ticket_app.gui.app", "ticket_app.gui.cart_flow", "ticket_app.gui.cart_widgets",
                 "ticket_app.gui.settings", "ticket_app.gui.validation", "ticket_app.gui.worker",
                 "ticket_app.gui.floating_cart", "ticket_app.gui.scroll_state"}

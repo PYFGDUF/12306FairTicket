@@ -288,7 +288,7 @@ def test_login_loads_inline_contacts_without_advancing_or_starting_task(main_win
             calls.append("login")
             self.relay("qr_status", {"status": "confirmed"})
 
-        def get_passengers(self):
+        def list_passengers(self):
             calls.append("contacts")
             return [{"passenger_name": "学生甲", "passenger_type": "3", "passenger_id_no": "private-id"}]
 
@@ -318,7 +318,7 @@ def test_login_remains_valid_when_automatic_contact_fetch_fails(main_window, qtb
         def ensure_login(self, **kwargs):
             self.relay("qr_status", {"status": "confirmed"})
 
-        def get_passengers(self):
+        def list_passengers(self):
             raise AppError("private-response-must-not-appear")
 
     monkeypatch.setattr(worker_module, "RailwayClient", Client)

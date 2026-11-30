@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from ticket_app.configuration import AppConfig
-from ticket_app.runner import TicketRunner
+from ticket_app.runner import BookingOutcome, TicketRunner
 
 
 class OfflineOrderSession:
@@ -16,17 +16,21 @@ class OfflineOrderSession:
         self.posts = []
         self.quiet_script = quiet_script
 
-    def post(self, url, *, data, timeout):
+    def post(self, url, *, data, timeout, **_kwargs):
         endpoint = url.rsplit("/", 1)[-1]
         self.posts.append((endpoint, dict(data)))
-        if endpoint == "getPassengerDTOs":
-            passengers = [
-                {"passenger_name": name, "passenger_type": "3",
-                 "passenger_id_type_code": "1", "passenger_id_no": "fixture-id",
-                 "mobile_no": "fixture-mobile", "allEncStr": "fixture-enc"}
-                for name in ("学生甲", "学生乙")
-            ]
-            payload = {"data": {"normal_passengers": passengers}}
+        passengers = [
+            {"passenger_name": name, "passenger_type": "3",
+             "passenger_id_type_code": "1", "passenger_id_no": "fixture-id",
+             "mobile_no": "fixture-mobile", "allEncStr": "fixture-enc"}
+            for name in ("学生甲", "学生乙")
+        ]
+        if endpoint == "query":
+            payload = {"status": True, "data": {"datas": passengers, "pageTotal": 1}}
+        elif endpoint == "checkUser":
+            payload = {"status": True, "data": {"flag": True}}
+        elif endpoint == "getPassengerDTOs":
+            payload = {"status": True, "data": {"normal_passengers": passengers}}
         elif endpoint == "submitOrderRequest":
             payload = {"status": True}
         elif endpoint == "initDc":
@@ -70,13 +74,12 @@ def test_ticket_types_and_quiet_preference_reach_exactly_one_final_form(label, c
     session = OfflineOrderSession(quiet_script)
     runner = TicketRunner(cfg, session=session)
     selected = runner._select_passengers()
-    prepared = runner._prepare_passengers_by_seat_code(selected)
     candidate = {"seat_label": label, "seat_type": code, "stock": "有", "ticket": {
         "station_train_code": "D1", "train_no": "fixture-train", "query_date": cfg.train_date,
         "from_station": cfg.cart_items[0].from_station, "to_station": cfg.cart_items[0].to_station,
         "secret_str": "fixture-secret", "left_ticket": "fixture-left",
     }}
-    assert runner._book_ticket(candidate, prepared)
+    assert runner._book_ticket(candidate) is BookingOutcome.SUCCESS
     confirmations = [data for endpoint, data in session.posts if endpoint == "confirmSingleForQueue"]
     assert len(confirmations) == 1
     form = confirmations[0]
@@ -88,6 +91,6 @@ def test_ticket_types_and_quiet_preference_reach_exactly_one_final_form(label, c
     assert [row[3] for row in identity_rows] == ["3", "3"]
     assert all(item["passenger_type"] == "3" for item in selected)
     assert [endpoint for endpoint, _ in session.posts] == [
-        "getPassengerDTOs", "submitOrderRequest", "initDc", "checkOrderInfo",
-        "getQueueCount", "confirmSingleForQueue",
+        "query", "checkUser", "submitOrderRequest", "initDc", "getPassengerDTOs",
+        "checkOrderInfo", "getQueueCount", "confirmSingleForQueue",
     ]

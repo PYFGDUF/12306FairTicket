@@ -521,18 +521,18 @@ class RailwayClientPreferenceTests(unittest.TestCase):
             client._prefetch_login_cookies = Mock()
             client._create_qr_code = Mock(return_value=(b"qr-bytes", "uuid"))
             client._check_qr_status = Mock(
-                side_effect=[("0", "waiting"), ("1", "scanned"), ("3", "expired")]
+                side_effect=[("0", "waiting"), ("1", "scanned"), ("3", "expired"), ("2", "confirmed")]
             )
+            client._complete_login = Mock(return_value=(True, "OK"))
 
-            with self.assertRaisesRegex(AppError, "二维码已过期"):
-                client.ensure_login()
+            self.assertTrue(client.ensure_login())
 
             statuses = [
                 event.data.get("status")
                 for event in events
                 if event.kind == "qr_status"
             ]
-            self.assertEqual(statuses, ["waiting", "scanned", "expired"])
+            self.assertEqual(statuses, ["waiting", "scanned", "expired", "waiting", "confirmed"])
 
 
 if __name__ == "__main__":

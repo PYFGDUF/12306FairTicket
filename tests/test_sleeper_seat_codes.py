@@ -11,7 +11,7 @@ import requests
 from ticket_app.client import RailwayClient
 from ticket_app.configuration import AppConfig, preference_capabilities
 from ticket_app.gui.settings import DEFAULT_VALUES, build_app_config, load_gui_settings, save_gui_settings
-from ticket_app.runner import TicketRunner
+from ticket_app.runner import BookingOutcome, TicketRunner
 
 
 @pytest.fixture(autouse=True)
@@ -90,11 +90,14 @@ def test_parse_to_order_sends_exact_code_and_capability_checked_berths(
 ):
     cfg = AppConfig.from_mapping(settings(seats=[label], stop_at="", berth_preference={"lower": 1-requested_middle, "middle": requested_middle}))
     runner = TicketRunner(cfg)
+    passenger = {"passenger_name": "测试甲", "passenger_id_no": "test-id", "passenger_id_type_code": "1"}
     calls = {}
     def post(url, data, **kwargs):
         endpoint = url.rsplit("/", 1)[-1]
         calls[endpoint] = data
         responses = {
+            "checkUser": {"flag": True},
+            "getPassengerDTOs": {"normal_passengers": [passenger]},
             "checkOrderInfo": {"submitStatus": True, "canChooseBeds": beds, "isCanChooseMid": middle},
             "getQueueCount": {"ticket": "test-left", "count": "0"},
             "confirmSingleForQueue": {"submitStatus": True},
@@ -104,12 +107,10 @@ def test_parse_to_order_sends_exact_code_and_capability_checked_berths(
     monkeypatch.setattr(runner.client, "submit_order_request", lambda _ticket: (True, "OK"))
     monkeypatch.setattr(runner.client, "init_dc", lambda: ("test-token", {}))
     monkeypatch.setattr(runner.client, "query_order_wait_time", lambda _token: (True, {"orderId": "test-order"}))
-    passenger = {"passenger_name": "测试甲", "passenger_id_no": "test-id", "passenger_id_type_code": "1"}
-    prepared = runner._prepare_passengers_by_seat_code([passenger])
     parsed = ticket(code)
     parsed["query_date"] = cfg.train_date
     selected = seat_candidates(runner, parsed)[0]
-    assert runner._book_ticket(selected, prepared)
+    assert runner._book_ticket(selected) is BookingOutcome.SUCCESS
     assert calls["getQueueCount"]["seatType"] == code
     for endpoint in ("checkOrderInfo", "confirmSingleForQueue"):
         assert calls[endpoint]["passengerTicketStr"].startswith(code + ",")

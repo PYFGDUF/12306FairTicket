@@ -7,6 +7,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
+from .timezone import BEIJING, now as beijing_now
+
 from .cart import (
     CartItem, reject_unresolved_cart_migration, cart_seat_types, normalize_cart_items,
     serialize_cart_items, validate_cart_items,
@@ -314,7 +316,7 @@ class AppConfig:
             parsed_date = datetime.strptime(self.train_date, "%Y-%m-%d").date()
         except ValueError as exc:
             raise AppError("TRAIN_DATE 格式错误，应为 YYYY-MM-DD") from exc
-        if parsed_date < date.today():
+        if parsed_date < beijing_now().date():
             raise AppError("TRAIN_DATE 不能早于今天")
         passenger_count = len(self.passenger_names)
         if self.auto_submit and not self.passenger_names:
@@ -424,8 +426,8 @@ def _parse_schedule_time(value: str, allow_empty: bool) -> Optional[datetime]:
         try:
             parsed = datetime.strptime(value, fmt)
             if fmt == "%H:%M:%S":
-                return datetime.combine(date.today(), parsed.time())
-            return parsed
+                return datetime.combine(beijing_now().date(), parsed.time(), tzinfo=BEIJING)
+            return parsed.replace(tzinfo=BEIJING)
         except ValueError:
             continue
     raise AppError(f"时间格式错误: {value}，应为 HH:MM:SS 或 YYYY-MM-DD HH:MM:SS")
@@ -436,7 +438,7 @@ def _resolve_schedule_time(value: str, now: datetime) -> Optional[datetime]:
     if not parsed:
         return None
     if len(value) == 8:
-        return datetime.combine(now.date(), parsed.time())
+        return datetime.combine(now.date(), parsed.time(), tzinfo=now.tzinfo or BEIJING)
     return parsed
 
 

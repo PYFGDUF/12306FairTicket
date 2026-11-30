@@ -44,6 +44,7 @@ from ticket_app.clock import ServerClock
 from ticket_app.configuration import AppConfig, AppError, ConnectionConfig, SEAT_SPECS, DEFAULT_CONFIG_FILE
 from ticket_app.input_parsing import split_multi_value_text
 from ticket_app.preferences import BERTH_SEAT_TYPES, SEATED_SEAT_TYPES
+from ticket_app.timezone import BEIJING
 
 from .settings import (
     DEFAULT_VALUES,
@@ -1157,10 +1158,10 @@ class MainWindow(CartFlow, WizardFlow, QMainWindow):
         if not restarting:
             self._last_run_stop_deadline = None
             if cfg.stop_at:
-                now = datetime.fromtimestamp(self._server_now_timestamp())
+                now = datetime.fromtimestamp(self._server_now_timestamp(), BEIJING)
                 self._last_run_stop_deadline = (
-                    datetime.combine(now.date(), datetime.strptime(cfg.stop_at, "%H:%M:%S").time())
-                    if len(cfg.stop_at) == 8 else datetime.strptime(cfg.stop_at, "%Y-%m-%d %H:%M:%S"))
+                    datetime.combine(now.date(), datetime.strptime(cfg.stop_at, "%H:%M:%S").time(), tzinfo=BEIJING)
+                    if len(cfg.stop_at) == 8 else datetime.strptime(cfg.stop_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING))
         self._restart_allowed = False
         self._return_after_stop = False
         self._prepare_for_run(cfg)
@@ -1177,7 +1178,7 @@ class MainWindow(CartFlow, WizardFlow, QMainWindow):
                 or not self._restart_allowed or self._last_run_config is None):
             return
         cfg = deepcopy(self._last_run_config)
-        now = datetime.fromtimestamp(self._server_now_timestamp())
+        now = datetime.fromtimestamp(self._server_now_timestamp(), BEIJING)
         if datetime.strptime(cfg.train_date, "%Y-%m-%d").date() < now.date():
             self._restart_allowed = False
             self._focus_first_error({"train_date": "乘车日期已过，请修改行程"})
@@ -1186,8 +1187,8 @@ class MainWindow(CartFlow, WizardFlow, QMainWindow):
         if cfg.stop_at:
             stop = self._last_run_stop_deadline
             if stop is None:
-                stop = (datetime.combine(now.date(), datetime.strptime(cfg.stop_at, "%H:%M:%S").time())
-                        if len(cfg.stop_at) == 8 else datetime.strptime(cfg.stop_at, "%Y-%m-%d %H:%M:%S"))
+                stop = (datetime.combine(now.date(), datetime.strptime(cfg.stop_at, "%H:%M:%S").time(), tzinfo=BEIJING)
+                        if len(cfg.stop_at) == 8 else datetime.strptime(cfg.stop_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING))
             if now >= stop:
                 self._restart_allowed = False
                 self._focus_first_error({"stop_at": "停止时间已过，请修改"})
@@ -1483,6 +1484,12 @@ class MainWindow(CartFlow, WizardFlow, QMainWindow):
             self._set_phase("querying", message)
         elif kind in {"order_wait", "queue", "queued"}:
             self._set_phase("queued", message)
+        elif kind == "order_state":
+            state = str(payload.get("order_state", ""))
+            if self._order_state != "success" and state in {"confirm_sent", "queued", "unknown", "success"}:
+                self._order_state = state
+                self._restart_allowed = False
+                self.order_button.setEnabled(True)
         elif kind == "order_success":
             first_success = not self._order_succeeded
             self._order_succeeded = True
@@ -1511,7 +1518,7 @@ class MainWindow(CartFlow, WizardFlow, QMainWindow):
     def _format_checked_time(value: object) -> str:
         try:
             timestamp = float(value) if value is not None else time.time()
-            return datetime.fromtimestamp(timestamp).strftime("%H:%M:%S")
+            return datetime.fromtimestamp(timestamp, BEIJING).strftime("%H:%M:%S")
         except (TypeError, ValueError, OverflowError, OSError):
             return str(value)[:19]
 
@@ -1641,14 +1648,16 @@ class MainWindow(CartFlow, WizardFlow, QMainWindow):
         text = self.start_at.text().strip()
         if not text:
             return None
-        now = datetime.fromtimestamp(self._server_now_timestamp())
+        now = datetime.fromtimestamp(self._server_now_timestamp(), BEIJING)
         for fmt in ("%Y-%m-%d %H:%M:%S", "%H:%M:%S"):
             try:
                 parsed = datetime.strptime(text, fmt)
             except ValueError:
                 continue
             if fmt == "%H:%M:%S":
-                parsed = datetime.combine(now.date(), parsed.time())
+                parsed = datetime.combine(now.date(), parsed.time(), tzinfo=BEIJING)
+            else:
+                parsed = parsed.replace(tzinfo=BEIJING)
             return parsed.timestamp()
         return None
 

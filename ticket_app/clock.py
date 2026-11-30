@@ -7,6 +7,7 @@ from typing import Dict, List
 import requests
 
 from .configuration import AppConfig, AppError, BASE_URL
+from .timezone import BEIJING
 from .runtime import CancellationToken, EventSink, RunCancelled, emit_event
 
 
@@ -157,7 +158,7 @@ class ServerClock:
         return True
 
     def now(self) -> datetime:
-        return datetime.fromtimestamp(self.now_timestamp())
+        return datetime.fromtimestamp(self.now_timestamp(), BEIJING)
 
     def now_timestamp(self) -> float:
         return self._base_server_timestamp + (time.perf_counter() - self._base_perf_counter)

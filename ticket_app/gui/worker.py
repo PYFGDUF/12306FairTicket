@@ -127,7 +127,7 @@ def _run_connection_operation(mode: str, cfg: Any, relay: Any,
             result = {"authenticated": authenticated, "contacts": None}
             if authenticated:
                 try:
-                    result["contacts"] = contact_display_rows(client.get_passengers())
+                    result["contacts"] = contact_display_rows(client.list_passengers())
                 except (InterruptedError, RunCancelled):
                     raise
                 except Exception as exc:
@@ -176,6 +176,10 @@ class _OperationEventRelay(_EventMethods):
     def _publish_event(self, kind: str, payload: Any) -> None:
         if kind == "order_success":
             self.owner._observed_order_state = "success"
+        elif kind == "order_state" and isinstance(payload, Mapping):
+            state = payload.get("order_state")
+            if self.owner._observed_order_state != "success" and state in {"confirm_sent", "queued", "unknown", "success"}:
+                self.owner._observed_order_state = state
         self.owner.runtime_event.emit(self.generation, kind, payload)
 
 

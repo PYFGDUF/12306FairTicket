@@ -147,7 +147,7 @@ def test_connection_modes_share_one_session_and_do_not_create_ticket_runners(
         def ensure_login(self, *, check_first):
             calls.append(("login", check_first))
 
-        def get_passengers(self):
+        def list_passengers(self):
             calls.append("contacts")
             return [{"passenger_name": "甲", "passenger_type": "3", "passenger_id_no": "PRIVATE"}]
 
@@ -186,7 +186,7 @@ def test_cancelling_slow_contact_read_drops_late_data_without_destroying_worker(
         def check_session(self):
             return True
 
-        def get_passengers(self):
+        def list_passengers(self):
             entered.set()
             assert release.wait(2)
             return [{"passenger_name": "迟到结果", "passenger_type": "1"}]

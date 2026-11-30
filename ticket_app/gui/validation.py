@@ -22,9 +22,28 @@ from ticket_app.preferences import (
 )
 
 from .settings import DEFAULT_VALUES
+from ticket_app.timezone import now as beijing_now
 
 
 VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+# Numeric field bounds in ``(canonical key, Chinese label, minimum, maximum,
+# inclusive, integer)`` order so alternative frontends can share one source.
+NUMERIC_FIELD_RULES: tuple[tuple[str, str, float, float, bool, bool], ...] = (
+    ("query_interval_seconds", "查询间隔", 0, 60, False, False),
+    ("pre_query_seconds", "预查询提前量", 0, 60, True, False),
+    ("hot_query_interval_seconds", "热点查询间隔", 0, 10, False, False),
+    ("hot_window_seconds", "热点窗口", 0, 120, True, False),
+    ("max_retries", "最大重试次数", 0, 100000, False, True),
+    ("request_timeout_seconds", "请求超时", 0, 120, False, False),
+    ("login_qr_timeout_seconds", "扫码超时", 0, 900, False, False),
+    ("login_qr_poll_seconds", "扫码轮询间隔", 0, 10, False, False),
+    ("time_sync_samples", "对时采样次数", 0, 30, False, True),
+    ("time_sync_max_rtt_seconds", "最大对时往返延迟", 0, 10, False, False),
+    ("order_wait_attempts", "排队查询次数", 0, 1000, False, True),
+    ("order_wait_interval_seconds", "排队查询间隔", 0, 60, False, False),
+    ("station_cache_days", "站点缓存天数", 1, 365, True, True),
+)
 
 
 def _field_value(values: Mapping[str, Any], key: str) -> Any:
@@ -90,7 +109,7 @@ def validate_gui_mapping(
     """
 
     errors: dict[str, str] = {}
-    today = today or date.today()
+    today = today or beijing_now().date()
     known_stations = {str(name).strip() for name in station_names if str(name).strip()}
 
     cart_items = []
@@ -183,21 +202,7 @@ def validate_gui_mapping(
                 except ValueError as exc:
                     errors["berth_preference"] = str(exc)
 
-    for key, label, minimum, maximum, inclusive, integer in (
-        ("query_interval_seconds", "查询间隔", 0, 60, False, False),
-        ("pre_query_seconds", "预查询提前量", 0, 60, True, False),
-        ("hot_query_interval_seconds", "热点查询间隔", 0, 10, False, False),
-        ("hot_window_seconds", "热点窗口", 0, 120, True, False),
-        ("max_retries", "最大重试次数", 0, 100000, False, True),
-        ("request_timeout_seconds", "请求超时", 0, 120, False, False),
-        ("login_qr_timeout_seconds", "扫码超时", 0, 900, False, False),
-        ("login_qr_poll_seconds", "扫码轮询间隔", 0, 10, False, False),
-        ("time_sync_samples", "对时采样次数", 0, 30, False, True),
-        ("time_sync_max_rtt_seconds", "最大对时往返延迟", 0, 10, False, False),
-        ("order_wait_attempts", "排队查询次数", 0, 1000, False, True),
-        ("order_wait_interval_seconds", "排队查询间隔", 0, 60, False, False),
-        ("station_cache_days", "站点缓存天数", 1, 365, True, True),
-    ):
+    for key, label, minimum, maximum, inclusive, integer in NUMERIC_FIELD_RULES:
         _validate_number(
             errors,
             values,

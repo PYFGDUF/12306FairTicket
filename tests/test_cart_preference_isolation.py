@@ -11,6 +11,7 @@ from ticket_app.cart import CartItem
 from ticket_app.configuration import AppConfig, ResponseFormatError
 from ticket_app.runner import TicketRunner
 from ticket_app.runtime import CancellationToken
+from ticket_app.timezone import BEIJING
 
 
 STATIONS = {"北京南": "VNP", "上海虹桥": "AOH", "北京": "BJP", "上海": "SHH"}
@@ -31,7 +32,7 @@ class SimulatedClock:
     elapsed = 0.0
 
     def now(self):
-        return datetime.combine(date.today(), datetime.min.time()) + timedelta(hours=7, seconds=self.elapsed)
+        return datetime.combine(date.today(), datetime.min.time(), BEIJING) + timedelta(hours=7, seconds=self.elapsed)
 
     def sync(self, *_args):
         return True
@@ -61,12 +62,15 @@ class BookingSession:
         self.active = None
         self.capabilities = capabilities
         self.first_refused = first_refused
+        self.submits = 0
         self.confirmations = 0
         self.dto_update = dto_update
 
-    def get(self, url, *, params, timeout):
+    def get(self, url, *, params=None, timeout):
         endpoint = url.rsplit("/", 1)[-1]
-        self.calls.append((endpoint, self.active, params.copy()))
+        self.calls.append((endpoint, self.active, (params or {}).copy()))
+        if endpoint == "init":
+            return response({})
         if endpoint == "queryOrderWaitTime":
             return response({"status": True, "data": {"orderId": "fixture-order"}})
         assert endpoint == "query"
@@ -80,18 +84,26 @@ class BookingSession:
         return response({"status": True, "data": {"result": ["|".join(raw)],
                         "map": {value: key for key, value in STATIONS.items()}}})
 
-    def post(self, url, *, data, timeout):
+    def post(self, url, *, data, timeout, **_kwargs):
         endpoint = url.rsplit("/", 1)[-1]
         if endpoint == "submitOrderRequest":
             self.active = data["secretStr"].removeprefix("fresh-")
         self.calls.append((endpoint, self.active, data.copy()))
+        passenger_row = {
+            "passenger_name": "测试旅客", "passenger_type": "1",
+            "passenger_id_type_code": "1", "passenger_id_no": "fixture-id",
+        }
+        if endpoint == "query":
+            return response({"status": True, "data": {"datas": [passenger_row], "pageTotal": 1}})
+        if endpoint == "checkUser":
+            return response({"status": True, "data": {"flag": True}})
         if endpoint == "getPassengerDTOs":
-            return response({"status": True, "data": {"normal_passengers": [{
-                "passenger_name": "测试旅客", "passenger_type": "1",
-                "passenger_id_type_code": "1", "passenger_id_no": "fixture-id",
-            }]}})
+            return response({"status": True, "data": {"normal_passengers": [passenger_row]}})
         if endpoint == "submitOrderRequest":
             assert self.active in SEGMENTS
+            self.submits += 1
+            if self.first_refused and self.submits == 1:
+                return response({"status": False, "messages": ["余票不足"]})
             return response({"status": True})
         if endpoint == "initDc":
             origin, destination, *_rest = SEGMENTS[self.active]
@@ -110,8 +122,7 @@ class BookingSession:
             return response({"status": True, "data": {"count": 0, "ticket": f"queue-{self.active}"}})
         if endpoint == "confirmSingleForQueue":
             self.confirmations += 1
-            return response({"status": True, "data": {
-                "submitStatus": not (self.first_refused and self.confirmations == 1)}})
+            return response({"status": True, "data": {"submitStatus": True}})
         pytest.fail(f"Unexpected booking endpoint: {endpoint}")
 
     def forms(self, endpoint):
@@ -148,7 +159,8 @@ def test_mixed_cart_keeps_exact_ticket_and_isolates_preferences(monkeypatch, rev
     runner, session, events = make_runner(monkeypatch, capabilities, reverse=reverse)
     assert runner.run() == 0
     expected_trains = ["D17", "G103"] if reverse else ["G103", "D17"]
-    assert [train for train, _ in session.forms("confirmSingleForQueue")] == expected_trains
+    assert [train for train, _ in session.forms("submitOrderRequest")] == expected_trains
+    assert [train for train, _ in session.forms("confirmSingleForQueue")] == [expected_trains[-1]]
     for endpoint in ("checkOrderInfo", "confirmSingleForQueue"):
         for train, data in session.forms(endpoint):
             expected_seat = SEGMENTS[train][2]
@@ -173,8 +185,10 @@ def test_mixed_cart_keeps_exact_ticket_and_isolates_preferences(monkeypatch, rev
     assert success.data["train_code"] == expected_trains[-1]
     assert success.data["seat_label"] == SEGMENTS[expected_trains[-1]][3]
     if not supported:
-        assert any("选座" in event.message for event in events if event.kind == "preference_fallback")
-        assert any("选铺" in event.message for event in events if event.kind == "preference_fallback")
+        expected_fallback = "选座" if reverse else "选铺"
+        unexpected_fallback = "选铺" if reverse else "选座"
+        assert any(expected_fallback in event.message for event in events if event.kind == "preference_fallback")
+        assert not any(unexpected_fallback in event.message for event in events if event.kind == "preference_fallback")
 
 
 def test_first_cart_success_never_submits_second_route(monkeypatch):
@@ -189,12 +203,30 @@ def test_first_cart_success_never_submits_second_route(monkeypatch):
     {"from_station_telecode": "BJP"}, {"to_station_telecode": "SHH"},
 ])
 def test_stale_confirmation_page_cannot_replace_cart_train_or_stations(monkeypatch, dto_update):
-    runner, session, _events = make_runner(monkeypatch, {}, dto_update=dto_update)
+    runner, session, _events = make_runner(monkeypatch, {}, first_refused=False, dto_update=dto_update)
     with pytest.raises(ResponseFormatError, match="本次候选"):
         runner.run()
     assert [train for train, _data in session.forms("submitOrderRequest")] == ["G103"]
     assert session.forms("getQueueCount") == []
     assert session.forms("confirmSingleForQueue") == []
+
+
+def test_ambiguous_confirm_never_tries_second_cart_candidate(monkeypatch):
+    runner, session, _events = make_runner(monkeypatch, {}, first_refused=False)
+    original_post = session.post
+
+    def refuse_confirm(url, *, data, timeout, **kwargs):
+        if url.endswith("/confirmSingleForQueue"):
+            session.calls.append(("confirmSingleForQueue", session.active, data.copy()))
+            return response({"status": True, "data": {"submitStatus": False}})
+        return original_post(url, data=data, timeout=timeout, **kwargs)
+
+    session.post = refuse_confirm
+    with pytest.raises(ResponseFormatError, match="submitStatus=false"):
+        runner.run()
+    assert [train for train, _data in session.forms("submitOrderRequest")] == ["G103"]
+    assert runner.order_state == "unknown"
+    assert not runner.safe_to_restart
 
 
 @pytest.mark.parametrize("blank", [None, ""])

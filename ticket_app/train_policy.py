@@ -13,7 +13,8 @@ from .input_parsing import split_multi_value_text
 
 
 TRAIN_CODE_PATTERN = re.compile(r"^(?:[A-Z][0-9]{1,5}|[0-9]{1,5})$")
-HIGH_SPEED_PREFIXES = ("G", "D", "C")
+# 国铁 2026 版《列车车次编排规定》第二批动车组新增 X/T/K；S 字头待第二批实施细则确认后再定。
+HIGH_SPEED_PREFIXES = ("G", "D", "C", "X", "T", "K")
 
 
 def normalize_train_codes(value: Any) -> list[str]:

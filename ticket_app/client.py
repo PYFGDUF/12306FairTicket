@@ -1,6 +1,7 @@
 import base64
 import logging
 import re
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -29,6 +30,22 @@ from .quiet_capability import extract_quiet_carriage_available
 
 
 _INIT_DC_SAFE_STOP = "尚未进入确认排队，本次任务已安全停止"
+
+#: How many QR codes one task may burn before it gives up on logging in.
+#:
+#: An expired code used to end the run, which meant the user had to start the task
+#: over -- losing the clock correction, the station load and the queue position they
+#: had already waited for.  Now the code is simply replaced.  The cap exists only so
+#: an unattended task cannot wait for a phone forever (20 codes at the default 180s
+#: per code is about an hour).
+LOGIN_QR_MAX_CODES = 20
+
+#: Minimum delay between attempts to load the left-ticket page for its cookies.
+QUERY_PAGE_RETRY_SECONDS = 60.0
+
+#: Official passenger-management page size and a defensive page cap.
+PASSENGER_PAGE_SIZE = 10
+MAX_PASSENGER_PAGES = 20
 
 
 @dataclass(frozen=True)
@@ -65,6 +82,10 @@ class RailwayClient:
             }
         )
         self.load_cookies()
+        #: Set by a frontend to ask for a fresh QR code without restarting the task.
+        self._qr_refresh = threading.Event()
+        self._query_page_ready = False
+        self._query_page_attempt = float("-inf")
 
     def load_cookies(self) -> None:
         if not self.cfg.persist_session:
@@ -143,12 +164,42 @@ class RailwayClient:
             return False
         logging.info("需要扫码登录 12306")
         self._prefetch_login_cookies()
+
+        # 二维码过期只是换一张码，不再让整个任务失败：校时、站点缓存和已经等待的
+        # 时间都保留下来，前端也不需要让用户重新开始任务。
+        for attempt in range(1, LOGIN_QR_MAX_CODES + 1):
+            if self._login_with_one_qr(attempt):
+                return True
+        raise AppError(
+            f"已连续生成 {LOGIN_QR_MAX_CODES} 个二维码仍未完成登录，请检查网络后重试"
+        )
+
+    def request_new_qr(self) -> None:
+        """Ask for a fresh QR code without stopping the task.
+
+        The login loop sits waiting for the phone; setting this wakes it so it issues
+        the next code.  A frontend calls it for its「重新扫码」button, which otherwise
+        has no way to help a user who could not scan the previous code in time.
+        """
+
+        self._qr_refresh.set()
+
+    def _login_with_one_qr(self, attempt: int) -> bool:
+        """Show one QR code and wait for it.  True once the login completes.
+
+        False means this code is finished -- expired, or replaced on request -- and
+        the caller issues the next one instead of ending the run.
+        """
+
         image_bytes, uuid = self._create_qr_code()
         if self.cfg.persist_session:
             self.cfg.qr_code_file.parent.mkdir(parents=True, exist_ok=True)
             self.cfg.qr_code_file.write_bytes(image_bytes)
             logging.info("二维码已保存到: %s", self.cfg.qr_code_file)
-        logging.info("请使用 12306 APP 扫码并确认登录")
+        if attempt > 1:
+            logging.info("已生成第 %d 个二维码，请继续使用 12306 APP 扫码", attempt)
+        else:
+            logging.info("请使用 12306 APP 扫码并确认登录")
         deadline = time.time() + self.cfg.login_qr_timeout_seconds
         emit_event(
             self.event_sink,
@@ -194,25 +245,45 @@ class RailwayClient:
                 )
                 return True
             elif code == "3":
-                emit_event(
-                    self.event_sink,
-                    "qr_status",
-                    "二维码已过期",
-                    status="expired",
-                    uuid=uuid,
-                )
-                raise AppError("二维码已过期，请刷新二维码后重试")
+                self._emit_code_expired(uuid)
+                return False
             else:
                 logging.warning("二维码状态异常: %s %s", code, message)
-            self.cancel_token.wait(self.cfg.login_qr_poll_seconds)
-        emit_event(
-            self.event_sink,
-            "qr_status",
-            "二维码已过期",
-            status="expired",
-            uuid=uuid,
-        )
-        raise AppError("等待扫码登录超时，请刷新二维码后重试")
+            if self._wait_for_next_poll():
+                logging.info("收到刷新二维码请求，正在生成新的二维码")
+                self._emit_code_expired(uuid, "已按请求刷新二维码")
+                return False
+        self._emit_code_expired(uuid)
+        return False
+
+    def _emit_code_expired(self, uuid: str, message: str = "二维码已过期，正在生成新的二维码") -> None:
+        """Report a code that can no longer be scanned.
+
+        The status stays ``expired`` so the frontend can show why the code changed,
+        but the run continues: another ``qr_ready`` follows immediately.
+        """
+
+        emit_event(self.event_sink, "qr_status", message, status="expired", uuid=uuid)
+
+    def _wait_for_next_poll(self) -> bool:
+        """Wait one poll interval.  True when a new code was requested meanwhile.
+
+        Sliced rather than a single sleep, so a refresh request (or a cancel) is
+        answered within a fraction of a second instead of after the full interval.
+        """
+
+        remaining = self.cfg.login_qr_poll_seconds
+        while remaining > 0:
+            if self._qr_refresh.is_set():
+                self._qr_refresh.clear()
+                return True
+            slice_seconds = min(0.2, remaining)
+            self.cancel_token.wait(slice_seconds)
+            remaining -= slice_seconds
+        if self._qr_refresh.is_set():
+            self._qr_refresh.clear()
+            return True
+        return False
 
     def _prefetch_login_cookies(self) -> None:
         for url in (
@@ -276,13 +347,43 @@ class RailwayClient:
         )
         payload = response.json()
         if str(payload.get("result_code")) == "0":
+            # The token exchange may succeed before the account session becomes
+            # usable. Confirm the session before publishing a successful scan.
+            if not self.check_session():
+                return False, "认证令牌已交换，但账号会话尚未建立，请在官方渠道检查后重新扫码"
             return True, str(payload.get("username") or "Success")
         return False, str(payload.get("result_message") or payload)
+
+    def _prepare_query_page(self) -> None:
+        """Load the left-ticket page so the session carries the cookies 12306 requires."""
+        if self._query_page_ready:
+            return
+        current = time.monotonic()
+        if current - self._query_page_attempt < QUERY_PAGE_RETRY_SECONDS:
+            return
+        self._query_page_attempt = current
+        try:
+            self.cancel_token.checkpoint()
+            response = self.session.get(
+                f"{BASE_URL}/otn/leftTicket/init",
+                params={"linktypeid": "dc"},
+                timeout=self.cfg.request_timeout_seconds,
+            )
+            status = getattr(response, "status_code", 200)
+            if isinstance(status, int) and not 200 <= status < 300:
+                raise ValueError(f"HTTP {status}")
+            self._query_page_ready = True
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            # A warm session from an earlier login can still query successfully.
+            logging.debug("余票查询页面预热失败: %s", type(exc).__name__)
 
     def query_tickets_result(
         self, from_code: str, to_code: str,
         before_request: Optional[Callable[[], None]] = None,
     ) -> TicketQueryResult:
+        self._prepare_query_page()
         params = {
             "leftTicketDTO.train_date": self.cfg.train_date,
             "leftTicketDTO.from_station": from_code,
@@ -386,6 +487,7 @@ class RailwayClient:
                     "from_station": station_map.get(item(6), item(6)),
                     "to_station": station_map.get(item(7), item(7)),
                     "location_code": item(15),
+                    "from_station_no": item(16), "to_station_no": item(17),
                     "left_ticket": item(12),
                     "seat_types": item(35),
                     "seats": seats,
@@ -393,12 +495,19 @@ class RailwayClient:
             )
         return tickets
 
-    def get_passengers(self) -> List[Dict[str, Any]]:
+    def get_booking_passengers(self, token: str) -> List[Dict[str, Any]]:
+        """Read booking-specific passengers after initDc, using its token.
+
+        This is intentionally separate from list_passengers(): management rows are
+        never reused to build submission strings, even if they contain allEncStr.
+        """
+        if not isinstance(token, str) or not token:
+            raise AppError("购票会话令牌缺失，无法读取乘车人")
         self.cancel_token.checkpoint()
         try:
             response = self.session.post(
                 f"{BASE_URL}/otn/confirmPassenger/getPassengerDTOs",
-                data={"_json_att": ""},
+                data={"_json_att": "", "REPEAT_SUBMIT_TOKEN": token},
                 timeout=self.cfg.request_timeout_seconds,
             )
             self.cancel_token.checkpoint()
@@ -412,18 +521,109 @@ class RailwayClient:
             self.cancel_token.checkpoint()
             if "response" in locals():
                 self._log_response_diagnostics(response, "getPassengerDTOs")
-            raise AppError("读取账号乘车人失败，接口响应无法确认；请检查登录状态后重试") from None
-        if not isinstance(payload, dict) or payload.get("status", True) is not True:
-            raise AppError("读取账号乘车人失败；请检查登录状态后重试")
+            raise ResponseFormatError("读取购票乘车人失败，接口响应无法确认") from None
+        if not isinstance(payload, dict) or payload.get("status") is not True:
+            raise ResponseFormatError("12306 返回的购票乘车人响应格式无效")
         data = payload.get("data")
         passengers = data.get("normal_passengers") if isinstance(data, dict) else None
         if not isinstance(passengers, list):
-            raise AppError("12306 返回的乘车人列表格式无效，请稍后重试")
+            raise ResponseFormatError("12306 返回的购票乘车人列表格式无效")
         if any(not isinstance(item, dict) or not isinstance(item.get("passenger_name"), str)
                or not item["passenger_name"].strip() for item in passengers):
-            raise AppError("12306 返回的乘车人资料缺少有效姓名，请到官方渠道核对后重试")
+            raise AppError("12306 返回的购票乘车人资料缺少有效姓名")
+        if any(
+            not isinstance(item.get(field), str) or not item[field].strip()
+            for item in passengers
+            for field in ("passenger_id_type_code", "passenger_id_no")
+        ):
+            raise AppError("12306 返回的购票乘车人资料缺少必要身份字段")
         self.cancel_token.checkpoint()
         return [item.copy() for item in passengers]
+
+    @staticmethod
+    def _passenger_page_total(value: Any) -> Optional[int]:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+        return None
+
+    def list_passengers(self) -> List[Dict[str, Any]]:
+        """Read the account's contact list from the passenger-management endpoint.
+
+        pageTotal is the total page count (the official page uses it as pageCount).
+        Never return a partial list when completeness cannot be established.
+        """
+        collected: List[Dict[str, Any]] = []
+        seen: set[tuple[Any, Any, Any]] = set()
+        page = 1
+        page_total: Optional[int] = None
+        while True:
+            self.cancel_token.checkpoint()
+            try:
+                response = self.session.post(
+                    f"{BASE_URL}/otn/passengers/query",
+                    data={"pageIndex": page, "pageSize": PASSENGER_PAGE_SIZE},
+                    headers={
+                        "Referer": f"{BASE_URL}/otn/view/passengers.html",
+                        "X-Requested-With": "XMLHttpRequest",
+                    },
+                    timeout=self.cfg.request_timeout_seconds,
+                )
+                self.cancel_token.checkpoint()
+                status = getattr(response, "status_code", 200)
+                if isinstance(status, int) and not 200 <= status < 300:
+                    raise ValueError("HTTP error")
+                payload = response.json()
+            except RunCancelled:
+                raise
+            except Exception:
+                self.cancel_token.checkpoint()
+                if "response" in locals():
+                    self._log_response_diagnostics(response, "passengersQuery")
+                raise AppError("读取账号乘车人失败，接口响应无法确认；请检查登录状态后重试") from None
+
+            if not isinstance(payload, dict) or payload.get("status") is not True:
+                raise AppError("读取账号乘车人失败；请检查登录状态后重试")
+            data = payload.get("data")
+            rows = data.get("datas") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                raise AppError("12306 返回的乘车人列表格式无效，请稍后重试")
+            if any(not isinstance(item, dict) or not isinstance(item.get("passenger_name"), str)
+                   or not item["passenger_name"].strip() for item in rows):
+                raise AppError("12306 返回的乘车人资料缺少有效姓名，请到官方渠道核对后重试")
+
+            for item in rows:
+                key = (item.get("passenger_name"), item.get("passenger_id_type_code"),
+                       item.get("passenger_id_no"))
+                if key in seen:
+                    raise AppError("12306 返回的乘车人分页结果重复，无法确认列表完整；请稍后重试")
+                seen.add(key)
+                collected.append(item.copy())
+
+            current = self._passenger_page_total(data.get("pageTotal"))
+            if page == 1:
+                if current is None or current < 0:
+                    raise AppError("12306 返回的乘车人分页信息无效，无法确认列表完整；请稍后重试")
+                page_total = current
+                if page_total > MAX_PASSENGER_PAGES:
+                    raise AppError("乘车人列表页数超过安全上限，无法确认列表完整；请稍后重试")
+            elif current is not None and current != page_total:
+                raise AppError("12306 返回的乘车人分页信息不一致，无法确认列表完整；请稍后重试")
+
+            if page_total == 0:
+                if collected:
+                    raise AppError("12306 返回的乘车人分页信息无效，无法确认列表完整；请稍后重试")
+                break
+            if page >= page_total:
+                break
+            if not rows:
+                raise AppError("12306 返回的乘车人分页结果为空但仍有后续页，无法确认列表完整；请稍后重试")
+            page += 1
+        self.cancel_token.checkpoint()
+        return collected
 
     @staticmethod
     def _log_response_diagnostics(response: Any, stage: str) -> None:
@@ -443,10 +643,19 @@ class RailwayClient:
             path = ""
         # Only fixed endpoint labels are safe to display: redirect paths can
         # themselves contain credentials or passenger identifiers.
+        #
+        # The first two are not stages this client requests -- they are where 12306
+        # sends a request it has decided to challenge.  `/otn/safeguard/init` and
+        # `/otn/passport` are the risk-verification entry points, so a response that
+        # lands there means "we never reached the stage at all", which is the single
+        # most useful thing this line can say.  They are matched first because a
+        # challenged call otherwise reports the useless `endpoint=other` (the final
+        # path contains neither the requested endpoint nor `login`).
         endpoint = "other"
-        for known in ("login", "checkUser", "getPassengerDTOs", "submitOrderRequest", "initDc", "checkOrderInfo",
+        for known in ("safeguard", "passport", "login", "checkUser", "getPassengerDTOs",
+                      "passengers/query", "submitOrderRequest", "initDc", "checkOrderInfo",
                       "getQueueCount", "confirmSingleForQueue", "queryOrderWaitTime"):
-            if known in path.split("/") or (known == "login" and "/login/" in path):
+            if known in path.split("/") or ("/" in known and known in path) or (known == "login" and "/login/" in path):
                 endpoint = known
                 break
         history = getattr(response, "history", ())
@@ -693,15 +902,17 @@ class RailwayClient:
             timeout=self.cfg.request_timeout_seconds,
         )
         payload = self._response_json_object(response, "confirmSingleForQueue")
-        # This request may already have created a server-side order. Only a
-        # literal boolean refusal permits the runner to try another candidate;
-        # a missing field or a truthy string cannot establish that it is safe.
+        # Only status=true plus data.submitStatus=true is success. After the
+        # final confirmation is sent, submitStatus=false, status=false, HTTP
+        # errors and message text are not proof that no order exists.
         if not isinstance(payload.get("status"), bool):
             raise ResponseFormatError(
                 "confirmSingleForQueue 返回缺少或包含无效的 status 布尔字段，订单结果无法确认；请核对官方订单状态"
             )
         if payload["status"] is False:
-            return False, _message_from_payload(payload)
+            raise ResponseFormatError(
+                "confirmSingleForQueue 返回 status=false，无法确认订单未被受理；请核对官方订单状态"
+            )
         response_data = payload.get("data")
         if not isinstance(response_data, dict):
             raise ResponseFormatError(
@@ -712,7 +923,9 @@ class RailwayClient:
                 "confirmSingleForQueue 返回缺少或包含无效的 submitStatus 布尔字段，订单结果无法确认；请核对官方订单状态"
             )
         if response_data["submitStatus"] is False:
-            return False, _message_from_payload(payload)
+            raise ResponseFormatError(
+                "confirmSingleForQueue 返回 submitStatus=false，无法证明订单未被受理；请核对官方订单状态"
+            )
         return True, "OK"
 
     def query_order_wait_time(self, token: str) -> Tuple[bool, Dict[str, Any]]:

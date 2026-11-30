@@ -283,10 +283,11 @@ def test_confirmation_resolves_the_same_ticket_types_as_editor(main_window):
 def test_continue_checks_a_past_stop_time_instead_of_silently_rolling_to_next_day(
     main_window, dispatched_jobs, monkeypatch,
 ):
+    from ticket_app.timezone import BEIJING
     prepare_confirmation(main_window)
     main_window.stop_at.set_disabled(False)
     main_window.stop_at.setText("12:00:00")
-    before_stop = datetime.combine(date.today(), datetime.strptime("11:59:00", "%H:%M:%S").time())
+    before_stop = datetime.combine(date.today(), datetime.strptime("11:59:00", "%H:%M:%S").time(), tzinfo=BEIJING)
     monkeypatch.setattr(main_window, "_server_now_timestamp", lambda: before_stop.timestamp())
     main_window._start_task()
     assert len(dispatched_jobs) == 1
@@ -304,11 +305,12 @@ def test_continue_checks_a_past_stop_time_instead_of_silently_rolling_to_next_da
 def test_continue_after_midnight_does_not_roll_original_stop_deadline_to_new_day(
     main_window, dispatched_jobs, monkeypatch,
 ):
+    from ticket_app.timezone import BEIJING
     prepare_confirmation(main_window)
     main_window.train_date.setDate(gui_app.QDate.currentDate().addDays(1))
     main_window.stop_at.set_disabled(False)
     main_window.stop_at.setText("23:59:00")
-    before_midnight = datetime.combine(date.today(), datetime.strptime("23:58:00", "%H:%M:%S").time())
+    before_midnight = datetime.combine(date.today(), datetime.strptime("23:58:00", "%H:%M:%S").time(), tzinfo=BEIJING)
     monkeypatch.setattr(main_window, "_server_now_timestamp", lambda: before_midnight.timestamp())
     main_window._start_task()
     assert len(dispatched_jobs) == 1

@@ -6,6 +6,7 @@ from copy import deepcopy
 import json
 import math
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
@@ -20,9 +21,14 @@ from ticket_app.preferences import SeatRelationPreference
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_DATA_DIR_OVERRIDE = os.environ.get("FAIRTICKET_DATA_DIR")
 _LOCAL_APPDATA = os.environ.get("LOCALAPPDATA")
-if _LOCAL_APPDATA:
+if _DATA_DIR_OVERRIDE:
+    LOCAL_DATA_DIR = Path(_DATA_DIR_OVERRIDE).expanduser()
+elif _LOCAL_APPDATA:
     LOCAL_DATA_DIR = Path(_LOCAL_APPDATA) / "12306FairTicket"
+elif sys.platform == "darwin":
+    LOCAL_DATA_DIR = Path.home() / "Library" / "Application Support" / "12306FairTicket"
 else:
     LOCAL_DATA_DIR = Path.home() / ".local" / "share" / "12306FairTicket"
 RUNTIME_DIR = LOCAL_DATA_DIR
