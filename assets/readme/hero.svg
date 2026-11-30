@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title desc">
+  <title id="title">12306 Fair Ticket · Windows 桌面端</title>
+  <desc id="desc">基于 Python 3.12 与 PySide6 的开源 12306 桌面与命令行购票助手，适配 UTC+08:00 校时、跨站点购物车、2026 新车次字头与不可逆订单安全机制。</desc>
+
+  <!-- Matte neutral charcoal container -->
+  <rect x="0" y="0" width="1200" height="300" rx="20" fill="#111317"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="19.25" fill="none" stroke="#262A33" stroke-width="1.5"/>
+
+  <!-- Top left app emblem: toned-down refined single rail blue -->
+  <g transform="translate(64, 54)">
+    <rect x="0" y="0" width="64" height="64" rx="16" fill="#2F6FEB"/>
+    <path d="M17 43V21c0-6.5 5-11 11-11h8c6 0 11 4.5 11 11v22c0 3.8-3 6.8-6.8 6.8H23.8C20 49.8 17 46.8 17 43Z" fill="#F6F8FA"/>
+    <rect x="22" y="16" width="20" height="13" rx="3.5" fill="#111317"/>
+    <circle cx="25" cy="40" r="3.2" fill="#2F6FEB"/>
+    <circle cx="39" cy="40" r="3.2" fill="#2F6FEB"/>
+    <path d="M22 50l-4.5 5.5M42 50l4.5 5.5M24 54.5h16" stroke="#F6F8FA" stroke-width="3" stroke-linecap="round"/>
+  </g>
+
+  <!-- Editorial typography -->
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif">
+    <text x="148" y="100" font-size="48" font-weight="700" letter-spacing="-0.8" fill="#F3F4F6">12306 Fair Ticket</text>
+
+    <!-- Main value proposition with generous breathing room -->
+    <text x="64" y="164" font-size="24" font-weight="500" fill="#D1D5DB">把准备做在开售前，把边界守在提交时。</text>
+
+    <!-- Subtle hairline rule -->
+    <line x1="64" y1="212" x2="1136" y2="212" stroke="#22262E" stroke-width="1"/>
+
+    <!-- Minimal metadata footer (no multi-color pill clutter) -->
+    <text x="64" y="252" font-size="18" fill="#8B949E">Python 3.12 · PySide6 桌面向导与 CLI 共享引擎 · UTC+08:00 校时 · G/D/C/X/T/K 新字头</text>
+    <text x="1136" y="252" text-anchor="end" font-size="18" font-weight="600" fill="#79A8FF">Windows · v2.1.0 Fork</text>
+  </g>
+</svg>

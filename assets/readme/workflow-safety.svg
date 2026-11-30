@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="330" viewBox="0 0 1200 330" role="img" aria-labelledby="title desc">
+  <title id="title">12306 Fair Ticket 时序维护与不可逆订单安全机制</title>
+  <desc id="desc">极简工程结构图：开售前四阶段校准预热流水线与不可逆确认请求安全边界。</desc>
+
+  <!-- Matte neutral charcoal container -->
+  <rect x="0" y="0" width="1200" height="330" rx="20" fill="#111317"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="328.5" rx="19.25" fill="none" stroke="#262A33" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif">
+    <!-- Part 1: Minimal linear timeline ending cleanly at the 4th dot -->
+    <text x="56" y="48" font-size="20" font-weight="600" fill="#F3F4F6">开售前准备与顺序轮询</text>
+    <text x="1144" y="48" text-anchor="end" font-size="18" fill="#6E7681">GUI 与 CLI 共用 TicketRunner</text>
+
+    <!-- Track line ends precisely at cx=975 -->
+    <line x1="90" y1="88" x2="975" y2="88" stroke="#2B303A" stroke-width="2"/>
+
+    <circle cx="90" cy="88" r="5" fill="#79A8FF"/>
+    <text x="90" y="122" font-size="18" font-weight="600" fill="#E5E7EB">启动校时</text>
+    <text x="90" y="146" font-size="18" fill="#8B949E">低 RTT 对齐服务器</text>
+
+    <circle cx="385" cy="88" r="5" fill="#8B949E"/>
+    <text x="385" y="122" font-size="18" font-weight="600" fill="#E5E7EB">T-3m / T-1m</text>
+    <text x="385" y="146" font-size="18" fill="#8B949E">复查会话与终校时</text>
+
+    <circle cx="680" cy="88" r="5" fill="#8B949E"/>
+    <text x="680" y="122" font-size="18" font-weight="600" fill="#E5E7EB">查询预热</text>
+    <text x="680" y="146" font-size="18" fill="#8B949E">预置 leftTicket/init</text>
+
+    <circle cx="975" cy="88" r="5" fill="#8B949E"/>
+    <text x="975" y="122" font-size="18" font-weight="600" fill="#E5E7EB">购物车顺序轮询</text>
+    <text x="975" y="146" font-size="18" fill="#8B949E">同站复用 · 共享限速</text>
+
+    <!-- Clean divider -->
+    <line x1="56" y1="176" x2="1144" y2="176" stroke="#22262E" stroke-width="1"/>
+
+    <!-- Part 2: Order safety boundary -->
+    <text x="56" y="212" font-size="20" font-weight="600" fill="#F3F4F6">不可逆订单状态机</text>
+    <text x="1144" y="212" text-anchor="end" font-size="18" fill="#6E7681">一旦触发确认请求即锁定自动重订</text>
+
+    <!-- Node: safe -->
+    <rect x="56" y="234" width="286" height="64" rx="10" fill="#171A21" stroke="#2B303A" stroke-width="1.2"/>
+    <text x="76" y="262" font-family="SFMono-Regular, Consolas, monospace" font-size="19" font-weight="600" fill="#F3F4F6">safe</text>
+    <text x="76" y="286" font-size="18" fill="#8B949E">校验与备选阶段，失败可继续</text>
+
+    <!-- Connector -->
+    <line x1="348" y1="266" x2="412" y2="266" stroke="#4B5563" stroke-width="1.8"/>
+    <polygon points="410,261 420,266 410,271" fill="#4B5563"/>
+
+    <!-- Node: confirm_sent -->
+    <rect x="426" y="234" width="314" height="64" rx="10" fill="#161C28" stroke="#3B6FD8" stroke-width="1.5"/>
+    <text x="446" y="262" font-family="SFMono-Regular, Consolas, monospace" font-size="19" font-weight="600" fill="#79A8FF">confirm_sent</text>
+    <text x="446" y="286" font-size="18" fill="#C9D1D9">已发确认请求 · 不可逆边界</text>
+
+    <!-- Connector -->
+    <line x1="746" y1="266" x2="808" y2="266" stroke="#4B5563" stroke-width="1.8"/>
+    <polygon points="806,261 816,266 806,271" fill="#4B5563"/>
+
+    <!-- Outcomes unified clean slate card -->
+    <rect x="822" y="226" width="322" height="80" rx="10" fill="#171A21" stroke="#2B303A" stroke-width="1.2"/>
+    <circle cx="844" cy="252" r="4.5" fill="#79A8FF"/>
+    <text x="860" y="258" font-size="18" font-weight="600" fill="#F3F4F6">success</text>
+    <text x="942" y="258" font-size="18" fill="#8B949E">· 停机并前往官网支付</text>
+    <circle cx="844" cy="284" r="4.5" fill="#D29922"/>
+    <text x="860" y="290" font-size="18" font-weight="600" fill="#E3B341">unknown</text>
+    <text x="948" y="290" font-size="18" fill="#8B949E">· 停机提示人工核对</text>
+  </g>
+</svg>
